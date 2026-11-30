@@ -7,7 +7,9 @@ import os
 from pathlib import Path, PurePosixPath
 import stat
 import sys
+import tempfile
 import time
+import uuid
 
 from flatten_music.flatten_music import (
     AUDIO_EXTENSIONS,
@@ -30,7 +32,24 @@ def rename_without_overwrite(source: Path, destination: Path) -> None:
         raise OSError(error, os.strerror(error), str(destination))
 
 
-def rename_download(event: dict, downloads: Path) -> None:
+def save_destination(entry: Path, event: dict, destination: Path, downloads: Path, info: os.stat_result) -> None:
+    event['localFile'] = {'path': destination.relative_to(downloads).as_posix(),
+                          'device': info.st_dev, 'inode': info.st_ino, 'mtimeNs': info.st_mtime_ns}
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=entry.parent, delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+        try:
+            json.dump(event, temporary)
+            temporary.close()
+            temporary_path.replace(entry)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+
+def matches_destination(plan: dict, info: os.stat_result) -> bool:
+    return (info.st_dev, info.st_ino, info.st_mtime_ns) == (plan['device'], plan['inode'], plan['mtimeNs'])
+
+
+def rename_download(entry: Path, event: dict, downloads: Path) -> None:
     if event['type'] != 'DownloadFileComplete':
         raise ValueError('expected a completed download event')
     relative = PurePosixPath(event['localFilename']).relative_to('/downloads')
@@ -40,24 +59,43 @@ def rename_download(event: dict, downloads: Path) -> None:
     source = downloads.joinpath(*relative.parts)
     if source.suffix.lower() not in AUDIO_EXTENSIONS:
         return
+    if planned := event.get('localFile'):
+        destination = downloads / planned['path']
+        if destination.parent != source.parent or destination.name == '..':
+            raise ValueError('invalid recorded destination')
+        try:
+            current = destination.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if (matches_destination(planned, current) and stat.S_ISREG(current.st_mode)
+                    and destination.resolve(strict=True) == destination and current.st_size == event['transfer']['size']):
+                # The rename already happened, or the file kept its original name.
+                return
     original = source.lstat()
     if not stat.S_ISREG(original.st_mode) or source.resolve(strict=True) != source:
         raise ValueError('download path must be a regular file without symlinks')
     if original.st_size != event['transfer']['size']:
         raise ValueError('download size differs from the completed transfer')
+    if planned and not matches_destination(planned, original):
+        raise ValueError('download changed before the recorded rename could finish')
 
     metadata = read_metadata(source, mutagen_file)
-    if metadata is None:
-        return
-    name = music_filename(metadata, source.suffix)
+    name = music_filename(metadata, source.suffix) if metadata else source.name
+    current = source.lstat()
+    if (current.st_dev, current.st_ino, current.st_ctime_ns) != (original.st_dev, original.st_ino, original.st_ctime_ns):
+        raise ValueError('download changed while its metadata was being read')
     if filename_key(source.name) == filename_key(name) or is_collision_variant(source.name, name):
+        save_destination(entry, event, source, downloads, original)
         return
 
     occupied = {filename_key(entry.name) for entry in source.parent.iterdir()}
     while True:
         destination = source.with_name(collision_safe_name(name, occupied))
+        # A restarted watcher can verify this destination if the rename already happened.
+        save_destination(entry, event, destination, downloads, original)
         current = source.lstat()
-        if (current.st_ino, current.st_ctime_ns) != (original.st_ino, original.st_ctime_ns):
+        if (current.st_dev, current.st_ino, current.st_ctime_ns) != (original.st_dev, original.st_ino, original.st_ctime_ns):
             raise ValueError('download changed while its metadata was being read')
         try:
             rename_without_overwrite(source, destination)
@@ -69,15 +107,24 @@ def rename_download(event: dict, downloads: Path) -> None:
 
 def drain_queue(downloads: Path, queue: Path, handled: Path) -> None:
     for entry in sorted(queue.glob('*.json')):
-        archived = handled / entry.name
-        if archived.exists():
+        try:
+            event = json.loads(entry.read_text(encoding='utf-8'))
+            transfer_id = uuid.UUID(event['transfer']['id'])
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+            print(f'{entry.name}: {error}', file=sys.stderr, flush=True)
+            entry.replace(handled / entry.name)
+            continue
+        archived = handled / f'{transfer_id}.json'
+        if archived.exists() or (handled / entry.name).exists():
             entry.unlink()
             continue
         try:
-            rename_download(json.loads(entry.read_text(encoding='utf-8')), downloads)
+            rename_download(entry, event, downloads)
         except (OSError, KeyError, TypeError, ValueError) as error:
             print(f'{entry.name}: {error}', file=sys.stderr, flush=True)
-        entry.replace(archived)
+            entry.replace(handled / entry.name)
+        else:
+            entry.replace(archived)
 
 
 def main() -> None:

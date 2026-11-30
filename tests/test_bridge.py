@@ -3,15 +3,17 @@ import json
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
+import uuid
 
 import httpx
 
 from app.config import Config
 from app.db import Database, DEFAULT_SETTINGS
 from app.importers import parse_csv, parse_spotify_items
-from app.library import scan_library
+from app.library import link_completed_downloads, scan_library
 from app.matching import rank_candidates
 from app.models import Track, TrackScope
 from app.service import QueueService
@@ -182,6 +184,34 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.db.get_track(1)['status'],'downloaded')
         self.assertEqual(self.db.queue(),0)
 
+    def test_scan_relinks_collected_tracks_with_old_or_missing_paths(self):
+        root = Path(self.directory.name).resolve() / 'music'
+        root.mkdir()
+        prior = root / '01 - Song.flac'
+        prior.write_bytes(b'old name')
+        current = prior.rename(root / f'{self.song.artist} - {self.song.title}.flac')
+        other = Track('Other song', ['Other artist'], duration_ms=180000)
+        other_file = root / 'Other artist - Other song.flac'
+        other_file.write_bytes(b'older download')
+        self.db.import_playlist('One', 'one', 'csv', [self.song, other])
+        self.db.update(1, status='downloaded', progress=100, local_path=str(prior))
+        self.db.update(2, status='downloaded', progress=100)
+        tags = {current: self.song, other_file: other}
+
+        def read_tags(path, *, easy):
+            track = tags[path]
+            return SimpleNamespace(get={'title': [track.title], 'artist': track.artists}.get,
+                                   info=SimpleNamespace(length=180))
+
+        with patch('app.library.File', side_effect=read_tags):
+            result = scan_library(self.db, [root])
+            self.assertEqual((result['matched'], result['relinked']), (0, 2))
+            self.assertEqual(scan_library(self.db, [root])['relinked'], 0)
+        for track_id, path in enumerate((current, other_file), start=1):
+            track = self.db.get_track(track_id)
+            self.assertEqual((track['status'], track['progress'], track['local_path']), ('downloaded', 100, str(path)))
+        self.assertEqual(self.db.queue(retry=True), 0)
+
 
 class MatchingTests(unittest.TestCase):
     def test_flac_preferred_and_256_mp3_rejected(self):
@@ -338,6 +368,42 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slskd.enqueue.await_count,1)
         with self.assertRaises(ValueError): await service.submit(1,0)
         self.assertEqual(self.db.queue(retry=True),0)
+
+    async def test_completed_transfer_links_to_the_final_filename_after_restart(self):
+        self.db.import_playlist('One', 'one', 'csv', [self.song])
+        self.db.update(1, status='queued', batch_id='test-batch')
+        transfer_id = str(uuid.uuid4())
+        slskd = AsyncMock()
+        slskd.downloads.return_value = [
+            {'id': transfer_id, 'batchId': 'test-batch', 'state': 'Completed, Succeeded', 'percentComplete': 100},
+        ]
+        service = QueueService(self.db, slskd)
+        await service.sync()
+        self.assertEqual(self.db.get_track(1)['status'], 'downloaded')
+        self.assertIsNone(self.db.get_track(1)['local_path'])
+
+        downloads = Path(self.directory.name).resolve() / 'music'
+        completions = Path(self.directory.name) / 'handled'
+        downloads.mkdir()
+        completions.mkdir()
+        final = downloads / 'Example Artist - Example Song [2].flac'
+        final.write_bytes(b'downloaded bytes')
+        receipt = completions / f'{transfer_id}.json'
+        event = {'type': 'DownloadFileComplete', 'localFilename': '/downloads/old-name.flac',
+                 'transfer': {'id': transfer_id, 'size': final.stat().st_size},
+                 'localFile': {'path': f'../music/{final.name}'}}
+
+        restarted = Database(self.db.path)
+        receipt.write_text(json.dumps(event))
+        link_completed_downloads(restarted, downloads, completions)
+        self.assertIsNone(restarted.get_track(1)['local_path'])
+
+        event['localFile']['path'] = final.name
+        receipt.write_text(json.dumps(event))
+        link_completed_downloads(restarted, downloads, completions)
+        self.assertEqual(restarted.get_track(1)['local_path'], str(final))
+        self.assertEqual(restarted.library(compact=True)['items'][0]['local_filename'], final.name)
+        slskd.enqueue.assert_not_awaited()
 
     async def test_search_worker_refills_while_automatic_submission_waits(self):
         self.db.import_playlist('One', 'one', 'csv', [

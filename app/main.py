@@ -90,7 +90,8 @@ def create_app(config=None, start_worker=True):
     db = Database(config.data_dir / 'library.sqlite3')
     client = httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False)
     slskd, spotify = Slskd(config, client), Spotify(config, client)
-    service = QueueService(db, slskd, download_slots=config.slskd_download_slots)
+    service = QueueService(db, slskd, download_slots=config.slskd_download_slots,
+                           downloads_dir=config.downloads_dir, completion_dir=config.completion_dir)
     genre_enrichment = GenreEnrichment(config, db, client)
     liked_import = LikedSongsImport(spotify, db, genre_enrichment.notify)
     scan_lock = asyncio.Lock()

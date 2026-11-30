@@ -5,8 +5,10 @@ import uuid
 from collections import defaultdict
 
 from .config import DEFAULT_DOWNLOAD_SLOTS
+from .library import link_completed_downloads
 from .matching import rank_candidates
-from .slskd import DOWNLOAD_REQUEST_LIMIT, REMOTE_ENQUEUE_TIMEOUT, SearchUnavailable, SubmissionRejected, transfer_cancelled, transfer_status
+from .slskd import (DOWNLOAD_INTERRUPTED, DOWNLOAD_REQUEST_LIMIT, REMOTE_ENQUEUE_TIMEOUT,
+                    SearchUnavailable, SubmissionRejected, transfer_cancelled, transfer_status)
 
 
 log = logging.getLogger(__name__)
@@ -21,10 +23,26 @@ def track_transfer(track, transfers):
         return transfers[0]
 
 
+def transfer_source(transfer):
+    return transfer.get('username'), transfer.get('filename'), transfer.get('size')
+
+
+def resumed_transfer(track, original, latest_by_source):
+    # slskd restores interrupted downloads with a new transfer ID and no batch ID.
+    # Require the old batch's shutdown record and the same peer, path, and size.
+    if not (original and original.get('removed') and original.get('exception') == DOWNLOAD_INTERRUPTED):
+        return None
+    latest = latest_by_source.get(transfer_source(track['selected'] or {}))
+    ended = (original.get('endedAt') or '').removesuffix('Z')
+    if latest and not latest.get('batchId') and ended and latest['requestedAt'].removesuffix('Z') > ended:
+        return latest
+
+
 class QueueService:
-    def __init__(self, db, slskd, *, download_slots=DEFAULT_DOWNLOAD_SLOTS):
+    def __init__(self, db, slskd, *, download_slots=DEFAULT_DOWNLOAD_SLOTS, downloads_dir=None, completion_dir=None):
         self.db, self.slskd = db, slskd
         self.download_slots = download_slots
+        self.downloads_dir, self.completion_dir = downloads_dir, completion_dir
         self.available_download_slots = download_slots
         self.check_cleared_transfers = True
         self.queue_changed = asyncio.Event()
@@ -58,6 +76,11 @@ class QueueService:
                 self.last_error = str(exc)
                 log.warning('Transfer reconciliation failed: %s', type(exc).__name__)
             self.wake()
+            if self.downloads_dir and self.completion_dir:
+                try:
+                    await asyncio.to_thread(link_completed_downloads, self.db, self.downloads_dir, self.completion_dir)
+                except Exception as exc:
+                    log.warning('Could not link completed downloads: %s', type(exc).__name__)
             await asyncio.sleep(5)
 
     def wake(self):
@@ -172,6 +195,9 @@ class QueueService:
             # slskd 0.26.0 can report an enqueue timeout while the download is still alive.
             self.db.update(track['id'], active_batch=track['batch_id'], status='failed',
                 error=f'{message}. slskd may still finish this transfer. Check it before retrying.')
+        elif message == DOWNLOAD_INTERRUPTED:
+            self.check_cleared_transfers = True
+            self.db.update(track['id'], active_batch=track['batch_id'], status='failed', error=message)
         elif use_fallback and fallback and track['selected'] == track['bulk_best']:
             self.db.update(track['id'], active_batch=track['batch_id'], status='approved', selected=fallback,
                 batch_id=None, progress=0, error=None, bulk_warning=f'Best source failed. Using the confirmed fallback. {message}')
@@ -187,7 +213,8 @@ class QueueService:
             if status in ('queued', 'downloading') and track['selected']:
                 self.occupied_peers.add(track['selected']['username'])
             if (status, progress, None) != (track['status'], track['progress'], track['error']):
-                self.db.update(track['id'], active_batch=track['batch_id'], status=status, progress=progress, error=None)
+                self.db.update(track['id'], active_batch=track['batch_id'], status=status, progress=progress, error=None,
+                    download_transfer_id=transfer.get('id') if status == 'downloaded' else None)
 
     def apply_batch(self, track, batch):
         if batch is None:
@@ -209,26 +236,46 @@ class QueueService:
 
     async def sync(self):
         timed_out = self.db.timed_out_transfers()
-        if self.check_cleared_transfers and timed_out:
+        interrupted = self.db.interrupted_transfers()
+        include_removed = self.check_cleared_transfers and bool(timed_out or interrupted or self.db.active_count())
+        if include_removed:
             transfers = await self.slskd.downloads(include_removed=True)
         else:
             transfers = await self.slskd.downloads()
+            unbatched = {transfer_source(t) for t in transfers if not t.get('batchId')}
+            if any(transfer_source(track['selected'] or {}) in unbatched for track in self.db.active() + interrupted):
+                transfers = await self.slskd.downloads(include_removed=True)
+
+        self.check_cleared_transfers = False
         by_batch = defaultdict(list)
+        latest_by_source = {}
         for transfer in transfers:
             by_batch[transfer.get('batchId')].append(transfer)
+            source = transfer_source(transfer)
+            requested = transfer.get('requestedAt')
+            if requested and (source not in latest_by_source or requested > latest_by_source[source]['requestedAt']):
+                latest_by_source[source] = transfer
+
+        for track in interrupted:
+            original = track_transfer(track, by_batch.get(track['batch_id'], []))
+            transfer = resumed_transfer(track, original, latest_by_source)
+            if transfer and (status := transfer_status(transfer)) != 'failed':
+                self.db.recover_failed_transfer(track, status, float(transfer.get('percentComplete') or 0),
+                    download_transfer_id=transfer.get('id') if status == 'downloaded' else None)
         for track in timed_out:
             transfer = track_transfer(track, by_batch.get(track['batch_id'], []))
             if transfer and (status := transfer_status(transfer)) != 'failed':
-                self.db.recover_timed_out_transfer(track, status, float(transfer.get('percentComplete') or 0))
-        self.check_cleared_transfers = False
+                self.db.recover_failed_transfer(track, status, float(transfer.get('percentComplete') or 0),
+                    download_transfer_id=transfer.get('id') if status == 'downloaded' else None)
 
         bridge_files = set()
         missing = defaultdict(list)
         for track in self.db.active():
             batch_id = track['batch_id']
             transfer = track_transfer(track, by_batch.get(batch_id, [])) if batch_id else None
+            transfer = resumed_transfer(track, transfer, latest_by_source) or transfer
             if transfer:
-                bridge_files.add((batch_id, transfer.get('filename')))
+                bridge_files.add((transfer.get('batchId'), transfer_source(transfer)))
             if batch_id in self.sending:
                 continue
             if not batch_id:
@@ -241,7 +288,7 @@ class QueueService:
                 missing[batch_id].append(track)
         active_transfers = [t for t in transfers if transfer_status(t) in ('queued', 'downloading')]
         self.occupied_peers = {t['username'] for t in active_transfers if t.get('username')}
-        other_downloads = sum((t.get('batchId'), t.get('filename')) not in bridge_files for t in active_transfers)
+        other_downloads = sum((t.get('batchId'), transfer_source(t)) not in bridge_files for t in active_transfers)
         self.available_download_slots = max(0, self.download_slots - other_downloads)
         self.wake()
 

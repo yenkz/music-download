@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 from app.db import Database
 from app.models import Track, TrackScope
 from app.service import QueueService
-from app.slskd import REMOTE_ENQUEUE_TIMEOUT
+from app.slskd import DOWNLOAD_INTERRUPTED, REMOTE_ENQUEUE_TIMEOUT
 
 
 BEST = {'filename': 'Song.flac', 'username': 'first', 'strong': True}
@@ -212,6 +212,48 @@ class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
             slskd.downloads.assert_awaited_once_with(include_removed=True)
             slskd.enqueue.assert_not_awaited()
 
+    async def test_sync_follows_downloads_resumed_without_a_batch_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / 'library.sqlite3')
+            db.import_playlist('Test', 'test', 'csv', [
+                Track('Resumed song', ['Artist']), Track('Finished song', ['Artist']), Track('Unrelated song', ['Artist']),
+            ])
+            first = BEST | {'size': 100}
+            second = first | {'filename': 'Finished.flac'}
+            third = first | {'filename': 'Unrelated.flac'}
+            for track_id, candidate in enumerate((first, second, third), start=1):
+                db.update(track_id, status='failed' if track_id == 2 else 'queued',
+                          batch_id=f'batch-{track_id}', selected=candidate, bulk_best=candidate, bulk_fallback=FALLBACK,
+                          error=DOWNLOAD_INTERRUPTED if track_id == 2 else None)
+
+            old = [
+                candidate | {'batchId': f'batch-{track_id}', 'state': 'Completed, Errored', 'removed': True,
+                             'exception': DOWNLOAD_INTERRUPTED, 'requestedAt': '2026-11-30T22:00:00',
+                             'endedAt': '2026-11-30T22:28:40.8Z'}
+                for track_id, candidate in enumerate((first, second, third), start=1)
+            ]
+            resumed = first | {'state': 'Queued, Remotely', 'requestedAt': '2026-11-30T22:28:43'}
+            finished = second | {'state': 'Completed, Succeeded', 'percentComplete': 100, 'removed': True,
+                                 'requestedAt': '2026-11-30T22:28:43'}
+            unrelated = third | {'state': 'InProgress', 'size': 101, 'requestedAt': '2026-11-30T22:28:43'}
+            history = [*old, resumed, finished, unrelated]
+            slskd = AsyncMock()
+            slskd.downloads.side_effect = lambda *, include_removed=False: history if include_removed else [resumed, unrelated]
+            service = QueueService(db, slskd)
+
+            await service.sync()
+
+            self.assertEqual((db.get_track(1)['status'], db.get_track(1)['batch_id']), ('queued', 'batch-1'))
+            self.assertEqual((db.get_track(2)['status'], db.get_track(2)['progress']), ('downloaded', 100))
+            self.assertEqual((db.get_track(3)['status'], db.get_track(3)['error']), ('failed', DOWNLOAD_INTERRUPTED))
+            self.assertEqual(service.available_download_slots, service.download_slots - 1)
+
+            resumed.update(state='Completed, Succeeded', percentComplete=100)
+            await service.sync()
+
+            self.assertEqual((db.get_track(1)['status'], db.get_track(1)['progress']), ('downloaded', 100))
+            slskd.enqueue.assert_not_awaited()
+
     async def test_review_searches_continue_with_full_queue_and_reconciliation_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             db = Database(Path(directory) / 'library.sqlite3')
@@ -225,7 +267,7 @@ class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
             reconciliation_failed = asyncio.Event()
             slskd = AsyncMock()
 
-            async def failing_downloads():
+            async def failing_downloads(*, include_removed=False):
                 reconciliation_failed.set()
                 raise OSError('Fixture status unavailable')
 

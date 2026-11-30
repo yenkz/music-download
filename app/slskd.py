@@ -6,6 +6,7 @@ import httpx
 
 DOWNLOAD_REQUEST_LIMIT = 2
 REMOTE_ENQUEUE_TIMEOUT = 'Download failed to enqueue remotely after hard time limit'
+DOWNLOAD_INTERRUPTED = 'Application shut down'
 
 
 class SlskdError(Exception):

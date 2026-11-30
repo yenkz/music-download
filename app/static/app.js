@@ -754,11 +754,11 @@ function sourceDetails(label, candidate) {
   return cell;
 }
 
-function trackMessage({bulk_warning, error}) {
+function trackMessage({bulk_warning, error, local_filename}) {
   const fallbackWarning = 'Best source failed. Using the confirmed fallback.';
   const message = error && bulk_warning?.trim() === `${fallbackWarning} ${error.trim()}`
     ? `The best source and fallback both failed. ${error.trim()}`
-    : [bulk_warning, error].filter(Boolean).join(' ');
+    : [local_filename, bulk_warning, error].filter(Boolean).join(' ');
   return message.replace(/Download failed to enqueue remotely after hard time limit of (\d+) secs\b\.?/gi,
     'slskd timed out after $1 seconds while queuing the download.');
 }
@@ -1142,7 +1142,8 @@ $('#pause-queue').onclick = () => action($('#pause-queue'), async () => {
 $('#scan-library').onclick = () => action($('#scan-library'), async () => {
   toast('Scanning configured music folders…');
   const result = await api('library/scan', 'POST');
-  toast(`${count(result.indexed, 'tagged file')} indexed · ${count(result.matched, 'track')} matched. ${result.warnings.join(' ')}`);
+  const relinked = result.relinked ? ` · ${count(result.relinked, 'track')} relinked` : '';
+  toast(`${count(result.indexed, 'tagged file')} indexed · ${count(result.matched, 'track')} matched${relinked}. ${result.warnings.join(' ')}`);
   await refresh();
 });
 $('#open-settings').onclick = () => action($('#open-settings'), async () => {

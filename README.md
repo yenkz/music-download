@@ -99,6 +99,8 @@ All playlists refer to a shared SQLite track record, including its queue state a
 - A unique slskd batch ID is saved **before** submission. If an HTTP response is lost or the app restarts, reconciliation uses that same batch ID, preventing another batch from being created.
 - Tagged local files are matched by ISRC or the same conservative metadata rule. Scanning is read-only and does not rename or retag files.
 
+When the macOS `fm` completion hook is configured, the bridge uses the slskd transfer ID to store the file's final name, including any suffix added to avoid a collision. The track's **Details** show that filename. Use **Scan local music** to recover links for older downloads or files moved or renamed outside the hook when their tags match.
+
 This deliberately favors avoiding incorrect merges. Missing IDs and missing duration may leave apparent duplicates distinct. Different recordings of the same song can have different ISRCs. Files downloaded outside this app are recognized only when you scan a configured folder and their tags match.
 
 Back up `data/app/library.sqlite3`, `data/slskd` and the Compose `slskd-data` volume. The volume keeps slskd's live SQLite databases inside Docker's Linux VM. On the first `make up` after updating, slskd copies its existing databases from `data/slskd/data` into the volume at startup, keeping the original files as a migration snapshot. If slskd history disappears, an unconfirmed transfer is held instead of downloading again; inspect the transfer in slskd. Collected records remain collected even if a music file is later removed. This first version has no force-redownload or acoustic-fingerprint deduplication feature.
@@ -129,7 +131,7 @@ If you prefer only slskd in Docker, complete `make setup` and edit `.env` as des
 make local
 ```
 
-Do not also run the `bridge` container on the same port. The script creates a Python virtual environment and uses the same `.env`. For direct Python execution, set `MUSIC_DIRS=./downloads;/absolute/path/to/your/music` to scan external music; `LIBRARY_DIR` controls Docker mounts, while `MUSIC_DIRS` controls native scanning. Python 3.11 or newer is required. OAuth tokens are saved locally with mode 0600; app data folders use mode 0700. `.env`, databases and downloads are excluded from Git and the Docker build context.
+Do not also run the `bridge` container on the same port. The script creates a Python virtual environment and uses the same `.env`. Native scans use `DOWNLOADS_DIR` by default. To include external music, set `MUSIC_DIRS` to a semicolon-separated list containing the downloads and library folders. `LIBRARY_DIR` controls Docker mounts. Python 3.11 or newer is required. OAuth tokens are saved locally with mode 0600; app data folders use mode 0700. `.env`, databases and downloads are excluded from Git and the Docker build context.
 
 ## Troubleshooting and checks
 

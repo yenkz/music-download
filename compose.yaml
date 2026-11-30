@@ -8,9 +8,11 @@ services:
       - "127.0.0.1:8765:8765"
     environment:
       APP_DATA_DIR: /data
+      DOWNLOADS_DIR: /music/downloads
       MUSIC_DIRS: /music/downloads;/music/library
       SLSKD_URL: http://slskd:5030
       SLSKD_API_KEY: ${SLSKD_API_KEY}
+      SLSKD_COMPLETION_DIR: /download-events/handled
       DOWNLOAD_SLOTS: ${DOWNLOAD_SLOTS:-20}
       SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
       SPOTIFY_REDIRECT_URI: http://127.0.0.1:8765/api/spotify/callback
@@ -19,6 +21,7 @@ services:
       GENRE_LOOKUP_DEEZER: ${GENRE_LOOKUP_DEEZER:-false}
     volumes:
       - ./data/app:/data
+      - ./data/slskd/post-download:/download-events:ro
       - type: bind
         source: ${DOWNLOADS_DIR:-./downloads}
         target: /music/downloads

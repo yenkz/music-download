@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .models import Track, TrackScope, genre_tags, normalize
-from .slskd import REMOTE_ENQUEUE_TIMEOUT
+from .slskd import DOWNLOAD_INTERRUPTED, REMOTE_ENQUEUE_TIMEOUT
 
 
 DEFAULT_SETTINGS = {'quality': 'flac_mp3', 'min_bitrate': 320, 'duration_tolerance': 5,
@@ -115,7 +115,7 @@ class Database:
             additions = {'release_year': 'INTEGER', 'genres': "TEXT NOT NULL DEFAULT '[]'", 'bpm': 'REAL',
                          'review_only': 'INTEGER NOT NULL DEFAULT 0', 'bulk_batch_id': 'INTEGER REFERENCES bulk_batches(id)',
                          'bulk_best': 'TEXT', 'bulk_fallback': 'TEXT', 'bulk_warning': 'TEXT',
-                         'bulk_search': 'INTEGER NOT NULL DEFAULT 0'}
+                         'bulk_search': 'INTEGER NOT NULL DEFAULT 0', 'download_transfer_id': 'TEXT'}
             for name, definition in additions.items():
                 if name not in columns:
                     db.execute(f'ALTER TABLE tracks ADD COLUMN {name} {definition}')
@@ -299,7 +299,7 @@ class Database:
 
     def update(self, track_id, *, active_batch=None, **values):
         allowed = {'status', 'candidates', 'selected', 'batch_id', 'search_id', 'progress', 'error', 'local_path',
-                   'bulk_best', 'bulk_fallback', 'bulk_warning'}
+                   'bulk_best', 'bulk_fallback', 'bulk_warning', 'download_transfer_id'}
         if not values or not values.keys() <= allowed:
             raise ValueError('Invalid track update')
         for key in ('candidates', 'selected', 'bulk_best', 'bulk_fallback'):
@@ -413,12 +413,17 @@ class Database:
             return [self.decode(row) for row in db.execute("""SELECT id, batch_id, selected, error FROM tracks
                 WHERE status='failed' AND batch_id IS NOT NULL AND error LIKE ?""", (f'%{REMOTE_ENQUEUE_TIMEOUT}%',))]
 
-    def recover_timed_out_transfer(self, track, status, progress):
+    def interrupted_transfers(self):
         with self.connect() as db:
-            db.execute("""UPDATE tracks SET status=?, progress=?, error=NULL, updated_at=?,
+            return [self.decode(row) for row in db.execute("""SELECT id, batch_id, selected, error FROM tracks
+                WHERE status='failed' AND batch_id IS NOT NULL AND error=?""", (DOWNLOAD_INTERRUPTED,))]
+
+    def recover_failed_transfer(self, track, status, progress, *, download_transfer_id=None):
+        with self.connect() as db:
+            db.execute("""UPDATE tracks SET status=?, progress=?, error=NULL, updated_at=?, download_transfer_id=?,
                 bulk_warning=CASE WHEN ?='downloaded' THEN NULL ELSE bulk_warning END
                 WHERE id=? AND batch_id=? AND status='failed' AND error=?""",
-                (status, progress, time.time(), status, track['id'], track['batch_id'], track['error']))
+                (status, progress, time.time(), download_transfer_id, status, track['id'], track['batch_id'], track['error']))
 
     def approval_group(self, limit, busy_peers, occupied_peers=()):
         with self.connect() as db:
@@ -471,12 +476,16 @@ class Database:
         scope = scope or TrackScope(playlist_id=playlist_id, status=status, query=query)
         where, args = track_conditions(scope)
         fields = ('t.id, t.title, t.artist, t.album, t.duration_ms, t.release_year, t.genres, t.bpm, t.status, '
-                  't.progress, t.error, t.bulk_warning') if compact else 't.*'
+                  't.progress, t.error, t.bulk_warning, t.local_path') if compact else 't.*'
         with self.connect() as db:
             db.execute('BEGIN')
             total = db.execute('SELECT COUNT(*) FROM tracks t WHERE '+where, args).fetchone()[0]
             rows = db.execute(f'SELECT {fields} FROM tracks t WHERE '+where+' ORDER BY t.id LIMIT ? OFFSET ?', (*args, limit, offset))
             items = [self.decode(r) for r in rows]
+            if compact:
+                for item in items:
+                    path = item.pop('local_path')
+                    item['local_filename'] = Path(path).name if path else None
             coverage_scope, coverage_args = track_conditions(TrackScope(playlist_id=scope.playlist_id))
             coverage = db.execute('''SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE json_array_length(genres)=0) AS genre,
                 COUNT(*) FILTER (WHERE release_year IS NULL) AS year, COUNT(*) FILTER (WHERE bpm IS NULL) AS bpm
