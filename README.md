@@ -38,7 +38,7 @@ If `.env` values change, recreate the containers:
 make recreate
 ```
 
-Stop everything with `make down`. Bind-mounted music and databases are preserved.
+Stop everything with `make down`. Music and application data persist across container restarts and replacements.
 
 ## Connect Spotify or use CSVs
 
@@ -101,7 +101,7 @@ All playlists refer to a shared SQLite track record, including its queue state a
 
 This deliberately favors avoiding incorrect merges. Missing IDs and missing duration may leave apparent duplicates distinct. Different recordings of the same song can have different ISRCs. Files downloaded outside this app are recognized only when you scan a configured folder and their tags match.
 
-Keep `data/app/library.sqlite3` and `data/slskd` across restarts. If slskd history disappears, an unconfirmed transfer is held instead of downloading again; inspect the transfer in slskd. Collected records remain collected even if a music file is later removed. This first version has no force-redownload or acoustic-fingerprint deduplication feature.
+Back up `data/app/library.sqlite3`, `data/slskd` and the Compose `slskd-data` volume. The volume keeps slskd's live SQLite databases inside Docker's Linux VM. On the first `make up` after updating, slskd copies its existing databases from `data/slskd/data` into the volume at startup, keeping the original files as a migration snapshot. If slskd history disappears, an unconfirmed transfer is held instead of downloading again; inspect the transfer in slskd. Collected records remain collected even if a music file is later removed. This first version has no force-redownload or acoustic-fingerprint deduplication feature.
 
 ## Music folders and concurrency
 
@@ -141,7 +141,7 @@ make config
 make test
 ```
 
-If slskd is online but not connected to Soulseek, check its network credentials and logs. If Spotify returns 403, check the dashboard’s authorized users, Premium and playlist ownership; CSV import remains available. A full transfer queue can delay approved downloads. Bulk searches can continue while transfers wait. Automatic matching respects settings at search time; re-search a review result after changing quality to replace its candidates.
+Queued searches wait for slskd to connect and log in to Soulseek. If it stays offline, check the network credentials and logs. If Spotify returns 403, check the dashboard’s authorized users, Premium and playlist ownership; CSV import remains available. A full transfer queue can delay approved downloads. Bulk searches can continue while transfers wait. Automatic matching respects settings at search time; re-search a review result after changing quality to replace its candidates.
 
 Open **Download batches** to check search and transfer progress. Individual searches use **Review matches** unless you enable individual automatic downloads in Preferences. The bridge converts its search time to milliseconds for slskd 0.26. [slskd timeout report](https://github.com/slskd/slskd/issues/1820)
 

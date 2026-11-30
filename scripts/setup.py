@@ -14,7 +14,7 @@ def main():
     parser.add_argument('--spotify-client-id', default='')
     args = parser.parse_args()
     os.umask(0o077)
-    for directory in ('data/app', 'data/slskd', 'downloads', 'incomplete', 'shared'):
+    for directory in ('data/app', 'data/slskd', 'data/slskd/data', 'downloads', 'incomplete', 'shared'):
         (ROOT / directory).mkdir(parents=True, exist_ok=True)
     slskd_config = ROOT / 'data/slskd/slskd.yml'
     try:

@@ -1,6 +1,7 @@
 import asyncio
-import time
 from urllib.parse import quote
+
+import httpx
 
 
 DOWNLOAD_REQUEST_LIMIT = 2
@@ -9,6 +10,10 @@ REMOTE_ENQUEUE_TIMEOUT = 'Download failed to enqueue remotely after hard time li
 
 class SlskdError(Exception):
     pass
+
+
+class SearchUnavailable(SlskdError):
+    """The search could not start because slskd or its Soulseek session is offline."""
 
 
 class SubmissionRejected(SlskdError):
@@ -38,35 +43,61 @@ class Slskd:
             raise SlskdError(f'slskd returned HTTP {response.status_code}. Check the API key and slskd logs.')
         return response.json()
 
+    async def require_search_session(self):
+        try:
+            session = await self.status()
+        except httpx.TransportError as exc:
+            raise SearchUnavailable('Waiting for slskd to become reachable.') from exc
+        if not (session.get('isConnected') and session.get('isLoggedIn')):
+            raise SearchUnavailable('Waiting for slskd to log in to Soulseek.')
+
     async def search(self, text, seconds):
         # Serialize search creation to respect slskd's API limiter; two searches can collect responses concurrently.
         async with self.search_lock:
             for attempt in range(4):
+                await self.require_search_session()
                 # slskd 0.26 uses milliseconds for searchTimeout.
-                response = await self.request('POST', 'searches', json={'searchText': text, 'searchTimeout': seconds * 1000,
-                    'fileLimit': 10000, 'responseLimit': 100, 'filterResponses': True}, timeout=30)
-                if response.status_code == 429 and attempt < 3:
+                try:
+                    response = await self.request('POST', 'searches', json={'searchText': text, 'searchTimeout': seconds * 1000,
+                        'fileLimit': 10000, 'responseLimit': 100, 'filterResponses': True}, timeout=30)
+                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    raise SearchUnavailable('Waiting for slskd to become reachable.') from exc
+                if response.status_code == 409:
+                    await self.require_search_session()
+                if response.status_code in (409, 429) and attempt < 3:
                     await asyncio.sleep(2 ** attempt)
                     continue
                 if response.status_code != 200:
-                    raise SlskdError(f'slskd search failed (HTTP {response.status_code}). Check its Soulseek connection.')
+                    raise SlskdError(f'slskd could not start the search (HTTP {response.status_code}).')
                 break
         search = response.json()
         identity = search['id']
-        deadline = time.monotonic() + seconds + 15
+        path = 'searches/'+identity
         try:
-            while not search.get('isComplete') and time.monotonic() < deadline:
-                await asyncio.sleep(1)
-                response = await self.request('GET', 'searches/'+identity)
-                response.raise_for_status()
-                search = response.json()
-            response = await self.request('GET', f'searches/{identity}/responses')
+            async with asyncio.timeout(seconds + 15):
+                # The Completed flag can be saved before EndedAt and the responses.
+                while not (search.get('isComplete') and search.get('endedAt')):
+                    await asyncio.sleep(1)
+                    response = await self.request('GET', path)
+                    response.raise_for_status()
+                    search = response.json()
+        except TimeoutError as exc:
+            raise SlskdError('slskd did not finish saving the search results in time. Retry the search.') from exc
+
+        try:
+            state = {flag.strip().casefold() for flag in search.get('state', '').split(',')}
+            if state & {'errored', 'cancelled'}:
+                raise SlskdError(f"slskd ended the search with state {search['state']}. Retry the search.")
+            response = await self.request('GET', path+'/responses')
             response.raise_for_status()
-            return identity, response.json()
+            responses = response.json()
+            if search.get('responseCount') and not responses:
+                raise SlskdError('slskd reported peer responses but returned none. Retry the search.')
+            return identity, responses
         finally:
-            # Results are persisted in our DB; don't leave thousands of old searches in slskd.
+            # Only remove finalized searches so slskd never updates a row we removed.
             try:
-                await self.request('DELETE', 'searches/'+identity)
+                await self.request('DELETE', path, timeout=5)
             except Exception:
                 pass
 

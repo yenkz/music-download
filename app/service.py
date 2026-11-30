@@ -6,7 +6,7 @@ from collections import defaultdict
 
 from .config import DEFAULT_DOWNLOAD_SLOTS
 from .matching import rank_candidates
-from .slskd import DOWNLOAD_REQUEST_LIMIT, REMOTE_ENQUEUE_TIMEOUT, SubmissionRejected, transfer_cancelled, transfer_status
+from .slskd import DOWNLOAD_REQUEST_LIMIT, REMOTE_ENQUEUE_TIMEOUT, SearchUnavailable, SubmissionRejected, transfer_cancelled, transfer_status
 
 
 log = logging.getLogger(__name__)
@@ -119,10 +119,14 @@ class QueueService:
                          else 'No results met the title, duration, and quality filters.')
             self.db.finish_search(track['id'], candidates=candidates, search_id=search_id,
                 status='review' if candidates else 'not_found', error=error)
+        except SearchUnavailable:
+            try:
+                await asyncio.sleep(5)
+            finally:
+                self.db.recover_interrupted_searches(track['id'])
         except asyncio.CancelledError:
             # No submission can have occurred while status is searching.
-            if self.db.get_track(track['id'])['status'] == 'searching':
-                self.db.update(track['id'], status='pending')
+            self.db.recover_interrupted_searches(track['id'])
             raise
         except Exception as exc:
             self.db.finish_search(track['id'], status='failed', error=str(exc))

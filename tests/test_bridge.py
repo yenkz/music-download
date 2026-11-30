@@ -15,7 +15,7 @@ from app.library import scan_library
 from app.matching import rank_candidates
 from app.models import Track, TrackScope
 from app.service import QueueService
-from app.slskd import Slskd, SubmissionRejected, transfer_status
+from app.slskd import Slskd, SlskdError, SubmissionRejected, transfer_status
 from app.spotify import Spotify, SpotifyError
 
 
@@ -224,8 +224,14 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_waits_for_peer_responses_with_millisecond_timeout(self):
         calls = []
         search_options = {}
+        polls = iter([
+            {'isComplete': True, 'endedAt': None},
+            {'isComplete': True, 'endedAt': '2026-11-30T22:17:12Z', 'state': 'Completed, TimedOut'},
+        ])
         async def handler(request):
             calls.append((request.method, request.url.path))
+            if request.url.path.endswith('/server'):
+                return httpx.Response(200, json={'isConnected': True, 'isLoggedIn': True})
             if request.method == 'POST':
                 search_options.update(json.loads(request.content))
                 return httpx.Response(200, json={'id':'search-id', 'isComplete':False})
@@ -234,15 +240,62 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json=responses() if search_options['searchTimeout'] >= 1000 else [])
             if request.method == 'DELETE':
                 return httpx.Response(204)
-            return httpx.Response(200, json={'id':'search-id', 'isComplete':True})
+            return httpx.Response(200, json=next(polls))
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             with patch('app.slskd.asyncio.sleep', new_callable=AsyncMock):
                 identity, results = await Slskd(self.config, client).search('Example Artist Example Song', 15)
         self.assertEqual(identity, 'search-id')
         self.assertEqual(search_options['searchTimeout'], 15000)
         self.assertTrue(rank_candidates(track_dict(), results, DEFAULT_SETTINGS)[0]['strong'])
-        self.assertEqual(calls, [('POST','/api/v0/searches'), ('GET','/api/v0/searches/search-id'),
+        self.assertEqual(calls, [('GET','/api/v0/server'), ('POST','/api/v0/searches'),
+                                 ('GET','/api/v0/searches/search-id'), ('GET','/api/v0/searches/search-id'),
                                  ('GET','/api/v0/searches/search-id/responses'), ('DELETE','/api/v0/searches/search-id')])
+
+    async def test_offline_searches_stay_pending_through_login_and_a_disconnect(self):
+        self.db.import_playlist('One', 'one', 'csv', [self.song])
+        self.db.queue()
+        calls = []
+        sessions = iter([False, True, False])
+
+        def handler(request):
+            calls.append(request.method)
+            if request.url.path.endswith('/server'):
+                return httpx.Response(200, json={'isConnected': True, 'isLoggedIn': next(sessions)})
+            return httpx.Response(409)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            service = QueueService(self.db, Slskd(self.config, client))
+            with patch('app.service.asyncio.sleep', new_callable=AsyncMock):
+                for _ in range(2):
+                    await service.process(self.db.claim_next())
+                    track = self.db.get_track(1)
+                    self.assertEqual(track['status'], 'pending')
+                    self.assertIsNone(track['error'])
+        self.assertEqual(calls, ['GET', 'GET', 'POST', 'GET'])
+
+    async def test_errored_or_unfinalized_searches_are_not_empty_results(self):
+        for state in ('errored', 'unfinalized'):
+            with self.subTest(state=state):
+                calls = []
+                search = {'id': 'search-id', 'isComplete': True}
+                if state == 'errored':
+                    search |= {'endedAt': '2026-11-30T22:17:12Z', 'state': 'Completed, Errored'}
+
+                def handler(request):
+                    calls.append((request.method, request.url.path))
+                    if request.url.path.endswith('/server'):
+                        return httpx.Response(200, json={'isConnected': True, 'isLoggedIn': True})
+                    if request.method == 'DELETE':
+                        return httpx.Response(204)
+                    return httpx.Response(200, json=search)
+
+                deadline = asyncio.timeout
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    with patch('app.slskd.asyncio.timeout', side_effect=lambda _: deadline(0)):
+                        with self.assertRaisesRegex(SlskdError, 'Errored|did not finish saving'):
+                            await Slskd(self.config, client).search('Example Song', 15)
+                self.assertEqual(calls, [('GET', '/api/v0/server'), ('POST', '/api/v0/searches')] +
+                                 ([('DELETE', '/api/v0/searches/search-id')] if state == 'errored' else []))
 
     async def test_search_results_wait_for_review_when_automatic_download_is_off(self):
         self.db.import_playlist('One','one','csv',[self.song])

@@ -126,9 +126,10 @@ class Database:
                 db.execute('''UPDATE tracks SET bulk_search=1 WHERE status IN ('pending','searching') AND bulk_batch_id IN
                     (SELECT id FROM bulk_batches WHERE confirmed_count IS NULL)''')
 
-    def recover_interrupted_searches(self):
+    def recover_interrupted_searches(self, track_id=None):
         with self.connect() as db:
-            db.execute("UPDATE tracks SET status='pending' WHERE status='searching'")
+            db.execute("UPDATE tracks SET status='pending' WHERE status='searching' AND (? IS NULL OR id=?)",
+                (track_id, track_id))
 
     @contextmanager
     def connect(self):

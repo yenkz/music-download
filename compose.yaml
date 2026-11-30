@@ -43,7 +43,8 @@ services:
     cap_drop: [ALL]
 
   slskd:
-    image: slskd/slskd:0.26.2
+    image: &slskd-image slskd/slskd:0.26.2
+    entrypoint: ["/bin/bash", "/init-slskd-data.sh"]
     # Command-line paths take precedence over host paths in slskd.yml.
     command: ["./slskd", "--downloads", "/downloads", "--incomplete", "/incomplete", "--shared", "/shared"]
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
@@ -69,6 +70,9 @@ services:
       SLSKD_NO_VERSION_CHECK: "true"
     volumes:
       - ./data/slskd:/app
+      - slskd-data:/app/data
+      - ./data/slskd/data:/legacy-data:ro
+      - ./scripts/init-slskd-data.sh:/init-slskd-data.sh:ro
       - type: bind
         source: ${DOWNLOADS_DIR:-./downloads}
         target: /downloads
@@ -85,6 +89,24 @@ services:
         read_only: true
         bind:
           create_host_path: false
+    depends_on:
+      slskd-data-init:
+        condition: service_completed_successfully
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
+
+  slskd-data-init:
+    image: *slskd-image
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["chown", "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}", "/state"]
+    volumes:
+      - slskd-data:/state
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+
+volumes:
+  slskd-data:
