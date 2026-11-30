@@ -1,4 +1,4 @@
-"""Apply flatten-music's filename rules to slskd completions on macOS."""
+"""Apply flatten-music's filename rules to completed slskd downloads."""
 
 import argparse
 import ctypes
@@ -11,7 +11,7 @@ import tempfile
 import time
 import uuid
 
-from flatten_music.flatten_music import (
+from flatten_music_rules import (
     AUDIO_EXTENSIONS,
     collision_safe_name,
     filename_key,
@@ -23,11 +23,19 @@ from mutagen import File as mutagen_file
 
 
 def rename_without_overwrite(source: Path, destination: Path) -> None:
-    rename = ctypes.CDLL(None, use_errno=True).renamex_np
-    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
-    rename.restype = ctypes.c_int
-    rename_excl = 0x00000004  # macOS RENAME_EXCL
-    if rename(os.fsencode(source), os.fsencode(destination), rename_excl):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == 'darwin':
+        rename = libc.renamex_np
+        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        rename_excl = 0x00000004
+        result = rename(os.fsencode(source), os.fsencode(destination), rename_excl)
+    else:
+        rename = libc.renameat2
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        at_fdcwd = -100
+        rename_noreplace = 1
+        result = rename(at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(destination), rename_noreplace)
+    if result:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), str(destination))
 

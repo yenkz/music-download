@@ -14,19 +14,15 @@ def main():
     parser.add_argument('--spotify-client-id', default='')
     args = parser.parse_args()
     os.umask(0o077)
-    for directory in ('data/app', 'data/slskd', 'data/slskd/data', 'data/slskd/post-download',
+    for directory in ('data/app', 'data/slskd/data', 'data/slskd/scripts',
+                      'data/slskd/post-download/pending', 'data/slskd/post-download/handled',
                       'downloads', 'incomplete', 'shared'):
         (ROOT / directory).mkdir(parents=True, exist_ok=True)
     slskd_config = ROOT / 'data/slskd/slskd.yml'
+    default_config = (ROOT / 'scripts/slskd.default.yml').read_text(encoding='utf-8')
     try:
-        with slskd_config.open('x') as config:
-            config.write(
-                "transfers:\n"
-                "  download:\n"
-                "    destination:\n"
-                "      subdirectory: '{}'\n"
-                "      exists: rename\n"
-            )
+        with slskd_config.open('x', encoding='utf-8') as config:
+            config.write(default_config)
     except FileExistsError:
         pass
     path = ROOT / '.env'

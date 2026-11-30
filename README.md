@@ -30,6 +30,8 @@ make up
 
 Open **[Playlist Bridge](http://127.0.0.1:8765)**. slskd’s own UI is at [http://127.0.0.1:5030](http://127.0.0.1:5030). Its login is `bridge`, with the random `SLSKD_WEB_PASSWORD` in `.env`. The app talks to slskd over Docker’s internal network.
 
+Compose starts the bundled download renamer automatically. New downloads are named from their audio tags as they complete, and the final filename appears in the track’s **Details**.
+
 Both web UIs bind to `127.0.0.1`. Only the Soulseek peer port, TCP 50300, is published for inbound peer connections. The app container listens on all interfaces inside Docker so the localhost mapping works; it is not published on your LAN.
 
 If `.env` values change, recreate the containers:
@@ -99,7 +101,7 @@ All playlists refer to a shared SQLite track record, including its queue state a
 - A unique slskd batch ID is saved **before** submission. If an HTTP response is lost or the app restarts, reconciliation uses that same batch ID, preventing another batch from being created.
 - Tagged local files are matched by ISRC or the same conservative metadata rule. Scanning is read-only and does not rename or retag files.
 
-When the macOS `fm` completion hook is configured, the bridge uses the slskd transfer ID to store the file's final name, including any suffix added to avoid a collision. The track's **Details** show that filename. Use **Scan local music** to recover links for older downloads or files moved or renamed outside the hook when their tags match.
+The bridge uses the slskd transfer ID to link each completed download to its final filename. Use **Scan local music** to recover links for older downloads or files moved or renamed outside the hook when their tags match.
 
 This deliberately favors avoiding incorrect merges. Missing IDs and missing duration may leave apparent duplicates distinct. Different recordings of the same song can have different ISRCs. Files downloaded outside this app are recognized only when you scan a configured folder and their tags match.
 
@@ -119,13 +121,27 @@ Docker gives slskd write access to `DOWNLOADS_DIR` and `INCOMPLETE_DIR`. The bri
 
 New setups save completed downloads directly in `DOWNLOADS_DIR`. To use this layout with an existing `data/slskd/slskd.yml`, set `transfers.download.destination.subdirectory` to the quoted string `'{}'`. With `transfers.download.destination.exists` set to `rename`, slskd gives incoming files a unique name when their filename is already in use.
 
+### Automatic download names
+
+The `download-renamer` service bundles the filename rules from `flatten-music` (formerly `fm`). It renames completed files in place to `Artist - Track (Version).ext` using embedded tags. The version is included when available, and a collision adds a suffix such as `[2]`. Files without usable artist or title tags keep their original names. Both `make up` and `make local` start the service. [Bundled filename rules source](https://github.com/yenkz/music-scripts/blob/4067aefedfb5b66058ab9cf6148fb7295bf90298/flatten_music/flatten_music.py)
+
+For an existing checkout, check `data/slskd/slskd.yml` for `integrations.scripts.rename_completed_download`. If it’s missing, merge the entry into your existing YAML. [Default slskd configuration](scripts/slskd.default.yml)
+
+If you installed the old macOS LaunchAgent, let it finish any pending renames, then unload it before starting the Compose service.
+
+```sh
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.music-download.rename-completed.plist"
+```
+
+Move the unloaded plist out of `~/Library/LaunchAgents` so it stays disabled after login. Run `make up` to apply the Compose changes once slskd has finished any active transfers. Check renames with `make logs SERVICE=download-renamer`. The completion hook follows the [slskd script configuration](https://github.com/slskd/slskd/blob/0.26.2/docs/config.md#scripts).
+
 slskd 0.26.2 supports two simultaneous searches. The bridge starts the next search as soon as a search worker is free, even while downloads are waiting for slots. Shorter search times in Preferences can finish batches sooner and may miss slower peers. The default is 15 seconds. [slskd source](https://github.com/slskd/slskd/blob/0.26.2/src/slskd/Program.cs#L657)
 
 The bridge groups approved files from the same peer into requests of up to five files and can submit to two peers concurrently. It prioritizes peers with no current downloads, using advertised free upload slots to break ties. Each file still uses one transfer slot. The limit in Download preferences works within `DOWNLOAD_SLOTS`, which defaults to 20 and also counts downloads started directly in slskd. When automatic downloads are enabled, strong individual matches can wait as approved downloads until a slot opens. Actual transfer speed depends on peers’ availability and upload queues. The download speed setting is in KiB/s. Downloads and partial files persist in separate host folders. Use a separate Soulseek account if another Soulseek client is already connected, since concurrent logins to one account can disconnect each other. For better reachability, forward router TCP port 50300 to this machine, if your network permits it. Compose pins the daemon to **slskd 0.26.2**. [slskd Docker guide](https://github.com/slskd/slskd/blob/0.26.2/docs/docker.md) · [slskd configuration guide](https://github.com/slskd/slskd/blob/0.26.2/docs/config.md)
 
 ## Run the app directly on macOS
 
-If you prefer only slskd in Docker, complete `make setup` and edit `.env` as described above, then run:
+To run the bridge itself outside Docker, complete `make setup` and edit `.env` as described above, then run:
 
 ```sh
 make local

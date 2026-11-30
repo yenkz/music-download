@@ -1,0 +1,15 @@
+transfers:
+  download:
+    destination:
+      subdirectory: '{}'
+      exists: rename
+
+integrations:
+  scripts:
+    rename_completed_download:
+      "on": [DownloadFileComplete]
+      run:
+        executable: /bin/sh
+        arglist:
+          - /app/scripts/enqueue-download.sh
+          - /app/post-download/pending

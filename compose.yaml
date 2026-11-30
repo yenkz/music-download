@@ -45,6 +45,26 @@ services:
       - no-new-privileges:true
     cap_drop: [ALL]
 
+  download-renamer:
+    build:
+      context: .
+      target: download-renamer
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    volumes:
+      - ./data/slskd/post-download:/download-events
+      - type: bind
+        source: ${DOWNLOADS_DIR:-./downloads}
+        target: /downloads
+        bind:
+          create_host_path: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
   slskd:
     image: &slskd-image slskd/slskd:0.26.2
     entrypoint: ["/bin/bash", "/init-slskd-data.sh"]
@@ -76,6 +96,7 @@ services:
       - slskd-data:/app/data
       - ./data/slskd/data:/legacy-data:ro
       - ./scripts/init-slskd-data.sh:/init-slskd-data.sh:ro
+      - ./scripts/enqueue-download.sh:/app/scripts/enqueue-download.sh:ro
       - type: bind
         source: ${DOWNLOADS_DIR:-./downloads}
         target: /downloads

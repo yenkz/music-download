@@ -10,11 +10,11 @@ help:
 	  'make setup              Create .env and data directories' \
 	  'make up                 Build and start the stack or apply configuration changes' \
 	  'make refresh            Rebuild the bridge while slskd keeps downloading' \
-	  'make local              Start slskd in Docker and run the app locally' \
+	  'make local              Start slskd and the download renamer in Docker, then run the app locally' \
 	  'make down               Stop the Docker services' \
 	  'make recreate           Force-replace all containers and interrupt active transfers' \
 	  'make status             Show Docker service status' \
-	  'make logs               Show recent Docker logs (SERVICE=slskd or bridge, TAIL=100)' \
+	  'make logs               Show recent Docker logs (SERVICE=slskd, bridge, or download-renamer, TAIL=100)' \
 	  'make config             Validate the Docker Compose configuration' \
 	  'make test               Install Python dependencies as needed and run the tests' \
 	  '' \
@@ -36,7 +36,7 @@ refresh:
 	$(COMPOSE) up -d --build --no-deps bridge
 
 local: setup
-	$(COMPOSE) up -d slskd
+	$(COMPOSE) up -d --build slskd download-renamer
 	sh scripts/run-local.sh
 
 down:
