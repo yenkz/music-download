@@ -187,10 +187,10 @@ class QueueService:
 
         active = self.db.active()
         bridge_batches = {track['batch_id'] for track in active if track['batch_id']}
+        # Remote queues hold slskd slots. Bridge batches already count toward active_count().
         other_downloads = sum(t.get('batchId') not in bridge_batches and transfer_status(t) in ('queued', 'downloading')
                               for t in transfers)
         self.available_download_slots = max(0, self.download_slots - other_downloads)
-        settings = self.db.settings()
         for track in active:
             batch_id = track['batch_id']
             if batch_id in self.sending:
@@ -206,7 +206,7 @@ class QueueService:
             if batch is not None:
                 self.apply_batch(track, batch)
             elif (track['status'] == 'submitting' and track['selected'] and time.time() - track['updated_at'] > 90
-                  and settings['queue_running'] and self.db.active_count() <= self.transfer_limit(settings)):
+                  and (settings := self.db.settings())['queue_running'] and self.db.active_count() <= self.transfer_limit(settings)):
                 # UUID conflict protection makes a repeat safe, even if the first response was lost.
                 await self.send(track)
             else:

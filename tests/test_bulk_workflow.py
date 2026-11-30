@@ -118,8 +118,14 @@ class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await service.sync()
             service.schedule(db.settings())
             await asyncio.gather(*service.submissions)
-            self.assertEqual(db.get_track(1)['status'], 'queued')
+            approved = db.get_track(1)
+            self.assertEqual(approved['status'], 'queued')
             slskd.enqueue.assert_awaited_once()
+
+            slskd.downloads.return_value = [remote | {'batchId': approved['batch_id']}]
+            await service.sync()
+            reviewed = await service.submit(2, 0)
+            self.assertEqual(reviewed['status'], 'queued')
 
     async def test_sync_restores_late_downloads_after_enqueue_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
