@@ -1,177 +1,182 @@
 # Playlist Bridge
 
-A local browser app that imports Spotify playlist metadata or Exportify CSVs, searches Soulseek through **slskd**, and keeps one persistent track library across all playlists. It runs on your machine; no hosted service or subscription is required for the app itself.
+Playlist Bridge turns Spotify playlists, Liked Songs, or CSV files into one local music library. Use it to find tracks through Soulseek, review matches, and track downloads in your browser. Playlists supply metadata. The bundled [slskd](https://github.com/slskd/slskd) service handles transfers.
 
-The default quality is **FLAC first, then MP3 at 320 kbps or above**. Bulk downloads use one confirmation for the best matches and fallbacks. Download only music you are authorized to obtain, and share only files you have permission to share.
+Download and share only files you have permission to obtain or distribute.
 
-## Start with Docker Desktop
+[Install](#install-and-start) · [Import a playlist](#import-a-playlist) · [Find and download music](#find-and-download-music) · [Troubleshooting](#troubleshooting) · [Update and back up](#update-and-back-up)
 
-Run the Make commands from this folder. Use `make` to list the available shortcuts.
+## Install and start
+
+### Prerequisites
+
+- **Docker with Compose.** Start Docker Desktop, or use Docker Engine with the Compose plugin on Linux. Check with `docker compose version` and `docker info`. [Docker installation guide](https://docs.docker.com/compose/install/)
+- **A terminal with `make` and Python 3.11 or newer.** Check with `make --version` and `python3 --version`. These commands use a Unix shell. On Windows, use a WSL terminal with Docker Desktop integration. Python on your host runs the setup script. Docker supplies the app runtime.
+- **A Soulseek username and password for searches and transfers.** If you already use another Soulseek client with that account, disconnect it before starting slskd. You can try CSV import with these fields blank.
+- **A CSV file or a Spotify developer app.** Start with CSV if you want to skip Spotify developer setup.
+
+Download and extract the source archive from the [v0.1.0 release](https://github.com/yenkz/music-download/releases/tag/v0.1.0), or use Git:
+
+```sh
+git clone --branch v0.1.0 https://github.com/yenkz/music-download.git
+cd music-download
+```
+
+Open a terminal in the folder containing `Makefile` and run:
 
 ```sh
 make setup
 ```
 
-This creates a private `.env`, random slskd API and web passwords, persistent data folders, and your local user/group IDs. Existing settings are preserved. Edit `.env` to set:
+Open the new `.env` file in a text editor. Fill in the Soulseek credentials you want slskd to use:
 
 ```dotenv
 SOULSEEK_USERNAME='your-soulseek-username'
 SOULSEEK_PASSWORD='your-soulseek-password'
-SPOTIFY_CLIENT_ID=your-spotify-client-id
 ```
 
-Use single quotes around values containing spaces, `$`, or `#`. Spotify login uses Authorization Code with PKCE and requires only the Client ID from your developer dashboard.
-
-Start Docker Desktop, then run:
+Keep these values in single quotes when they contain spaces, `$`, or `#`. Setup generates the slskd API key and local web password, records your user and group IDs, and creates the data folders. Running setup again preserves your settings. Keep `.env` private.
 
 ```sh
 make up
 ```
 
-Open **[Playlist Bridge](http://127.0.0.1:8765)**. slskd’s own UI is at [http://127.0.0.1:5030](http://127.0.0.1:5030). Its login is `bridge`, with the random `SLSKD_WEB_PASSWORD` in `.env`. The app talks to slskd over Docker’s internal network.
+Open [Playlist Bridge](http://127.0.0.1:8765). The first build can take a few minutes. The [slskd dashboard](http://127.0.0.1:5030) uses username `bridge` and the generated `SLSKD_WEB_PASSWORD` from `.env`. These web interfaces bind to your own machine. Docker also publishes TCP port 50300 for Soulseek peer connections.
 
-Compose starts the bundled download renamer automatically. New downloads are named from their audio tags as they complete, and the final filename appears in the track’s **Details**.
+If your newer Python is available under a versioned command, add `PYTHON=python3.14` to `make setup` and `make up`, using the command installed on your machine.
 
-Both web UIs bind to `127.0.0.1`. Only the Soulseek peer port, TCP 50300, is published for inbound peer connections. The app container listens on all interfaces inside Docker so the localhost mapping works; it is not published on your LAN.
+Use `make down` when you finish. Your library, files, and transfer history persist. Run `make up` again to resume.
 
-If `.env` values change, recreate the containers:
+## Import a playlist
 
-```sh
-make recreate
+### Use a CSV
+
+1. Export a playlist or Liked Songs from [Exportify](https://exportify.app/), or make a UTF-8 CSV using the example below. Extract ZIP exports first.
+2. In **Import playlist CSVs**, click **Choose CSV files** or drop your files into the app. You can import several playlists at once.
+3. Pick the new playlist in the sidebar. Importing adds tracks to your library. Use the download controls when you are ready to search.
+
+For a quick import test, save this as `example.csv`:
+
+```csv
+title,artist,album,duration_ms,year,genre,bpm
+Example Track,Example Artist,Example Album,180000,2024,House,124
 ```
 
-Stop everything with `make down`. Music and application data persist across container restarts and replacements.
+Only `title` and `artist` are required for a plain CSV. Include `duration_ms` in milliseconds to help the app compare recordings. It also reads `spotify_id`, `isrc`, `style`, and the usual [Exportify columns](https://github.com/watsonbox/exportify#export-format). Use a distinct filename for each playlist. Reimporting the same name refreshes its membership while preserving the original track records and any collected files.
 
-## Connect Spotify or use CSVs
+### Connect Spotify directly
 
-In the [Spotify developer dashboard](https://developer.spotify.com/dashboard), add this exact redirect URI to your app:
+1. Create a Web API app in the [Spotify developer dashboard](https://developer.spotify.com/dashboard) and register this exact redirect URI.
 
-```text
-http://127.0.0.1:8765/api/spotify/callback
-```
+   ```text
+   http://127.0.0.1:8765/api/spotify/callback
+   ```
 
-Click **Connect**, authorize in your browser, then paste a playlist URL or choose **Browse my playlists**. User login is required for private playlists and user-specific access; a Client ID and secret are application credentials, not a logged-in user token.
+2. Copy the dashboard’s **Client ID** into `.env` as `SPOTIFY_CLIENT_ID`. The app uses PKCE with your Client ID. Run `make refresh` if the Docker stack is already running.
+3. Open Playlist Bridge via `127.0.0.1` and click **Connect**. After granting access, paste a playlist URL and click **Import playlist**, choose **Browse my playlists**, or click **Import Liked Songs**.
 
-Choose **Import Liked Songs** to import your saved library. If Spotify needs permission to read your saved songs, the import starts after you grant it. The import follows every page and refreshes the same Liked Songs entry when repeated. You can open the playlist as soon as the tracks are saved, while the app looks up available artist genres and tempo in the background. [Spotify saved tracks](https://developer.spotify.com/documentation/web-api/reference/get-users-saved-tracks) · [Spotify audio features access](https://developer.spotify.com/blog/2024-11-27-changes-to-the-web-api)
+Spotify Development Mode requires an active Premium subscription for the developer app owner. Authorized-user limits apply, and Spotify can restrict playlist contents to playlists the signed-in user owns or collaborates on. If direct import is unavailable, use CSV. [Spotify developer access](https://developer.spotify.com/blog/2026-02-06-update-on-developer-access-and-platform-security) · [Spotify redirect URI rules](https://developer.spotify.com/documentation/web-api/concepts/redirect_uri)
 
-Spotify’s current development rules require Premium for the app owner, restrict authorized users, and can limit playlist contents to playlists the user owns or collaborates on. Endpoint changes for older integrations were postponed, so actual access depends on your app. The importer handles both `/items` with the `item` field and older `/tracks` responses. It paginates the full playlist and skips local tracks and episodes. See Spotify’s [migration guide](https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide) and [developer access update](https://developer.spotify.com/blog/2026-02-06-update-on-developer-access-and-platform-security).
+Reimporting a Spotify playlist or Liked Songs refreshes its membership. Local Spotify tracks and podcast episodes are skipped. The sidebar shows progress for background genre and tempo lookups when metadata is available.
 
-When Liked Songs or another playlist is unavailable through your own app, you can import its CSV. Exportify can include artist and album genres and tempo when available. The importer also accepts plain CSVs with `title,artist,album,duration_ms` and optional `year`, `genre`, `style` and `bpm` columns. Importing a CSV with matching track IDs adds its metadata to existing tracks. Drag in multiple files to import many playlists at once. Extract ZIP exports first. [Exportify](https://exportify.app/) · [Exportify columns](https://github.com/watsonbox/exportify#export-format)
+## Find and download music
 
-CSV filenames identify playlists: reimporting the same filename refreshes its membership. Use distinct filenames for distinct playlists. Spotify playlist IDs identify direct imports. Imports only update metadata and membership; they do not start downloads. Removing a song from a refreshed playlist does not delete its library record or music file.
+1. Select the playlist you imported. If you already have tagged copies in your [music folders](#music-folders-and-sharing), click **Scan local music** first. Matched files appear under **Collected**.
+2. Try a single track. Click **Find** on its row. When candidates are ready, click **Review**, check the filename, duration, and format, and click **Download** on the source you want.
+3. For a batch, use search or **Filters** to narrow the playlist. Click **Apply filters**. **Prepare** includes eligible tracks across all pages of that view. Check individual tracks first to limit preparation to your selection.
+4. Review the sources, then confirm. **Confirm as matches are found** approves strong matches while searches are still running. You can also wait for the full list and approve it after reviewing the sources. A confirmed transfer gets one fallback attempt when a fallback exists and the first attempt definitively fails.
+5. Check **Download batches** and its **Needs attention** filter for tracks that need review or have transfer errors. Completed files appear in your downloads folder. Open **Details** on the track for its linked filename.
 
-### Automatic genre lookup
+The default preference is FLAC first, then MP3 at 320 kbps. Change quality, search time, concurrency, or automatic approval for individual strong matches in **Preferences**. Matching uses the filenames and audio details reported by peers. Review source details when the exact recording or audio quality matters.
 
-Spotify, Liked Songs, and CSV imports queue a background lookup as soon as the playlist is saved. The sidebar shows progress and the filters read new genres and BPM as they are saved. The app resumes unfinished jobs after a restart.
+**Pause queue** stops new searches and transfer submissions. Searches already in progress finish and slskd continues handling existing transfers.
 
-The local catalog matches Beatport by ISRC, title, and duration, and applies verified Bandcamp CSV tags by Spotify ID or ISRC. It fills remaining genre gaps with Discogs release matches and MusicBrainz artist tags. Build or refresh the catalog with the snapshots you want available:
+### Filters and duplicate tracks
 
-```sh
-.venv/bin/python -m app.genre_catalog \
-  --beatport snapshots/bp_track.csv snapshots/bp_genre.csv snapshots/bp_subgenre.csv \
-  --discogs snapshots/discogs_masters.xml.gz \
-  --musicbrainz snapshots/artist_genres_extract.jsonl.gz snapshots/musicbrainz_genres.json \
-  --bandcamp-csv data/liked-songs-bandcamp-styles.csv
-```
+Filter by artist, title, album, duration, release year, BPM, and included or excluded genres. Exclusion-only genre filters and BPM ranges keep tracks with unknown values by default. Change the missing-metadata options in **Filters**. Use **Add metadata CSV** in that panel to add tags to tracks in the current playlist with matching Spotify IDs or ISRCs.
 
-The command replaces `data/app/genre-catalog.sqlite3` atomically, so include all the sources you want to keep. Beatport's track file can also be the ZIP containing `bp_track.csv`. Get the inputs from the [Beatport snapshot](https://www.kaggle.com/datasets/mcfurland/10-m-beatport-tracks-spotify-audio-features), [Discogs monthly dumps](https://data.discogs.com/), and [Soundlore MusicBrainz extract](https://github.com/aydearcas/Soundlore/tree/main/sources). Pass `--bandcamp-csv` once for each verified metadata CSV. [Bandcamp’s documented API](https://bandcamp.com/developer) covers label and fulfillment accounts.
+Playlists share track records and transfer history. The app matches Spotify IDs, ISRC recording IDs, or the same normalized title and artist list with a duration within two seconds. Versions such as live recordings and remixes stay distinct when their metadata identifies them. Missing IDs or duration can leave apparent duplicates. A local scan uses file tags to recognize existing copies and can relink files moved outside the app.
 
-Optional live lookups use recording IDs for tracks still missing genres. Set `APPLE_MUSIC_DEVELOPER_TOKEN` and optionally `APPLE_MUSIC_STOREFRONT` (defaults to `us`) for [Apple Music](https://developer.apple.com/documentation/applemusicapi/get-multiple-catalog-songs-by-isrc). Set `GENRE_LOOKUP_DEEZER=true` to enable Deezer album genres. Both are off by default. Restart the bridge after changing these settings.
+## Music folders and sharing
 
-## Bulk workflow
+| Setting in `.env` | Default | Purpose |
+| --- | --- | --- |
+| `DOWNLOADS_DIR` | `./downloads` | Completed downloads. |
+| `INCOMPLETE_DIR` | `./incomplete` | Partial downloads. |
+| `LIBRARY_DIR` | `./shared` | Existing music to scan and **share with Soulseek peers**. |
+| `DOWNLOAD_SLOTS` | `20` | slskd transfer limit, including transfers started in its dashboard. |
+| `DOWNLOAD_SPEED_LIMIT` | `100000` | slskd download limit in KiB/s. |
 
-1. Select **Liked Songs** or another playlist in the sidebar. If you already have music files, set `LIBRARY_DIR` below and click **Scan local music**.
-2. Expand **Filters** beside search. Pick artists from the results, include or exclude genres and styles, and set inclusive release-year and BPM ranges. Click **Apply filters** to update the library. Rock also matches tags such as indie rock. A BPM range keeps tracks with unknown BPM by default. When you only exclude genres, the default keeps untagged tracks and shows how many are missing tags. **Add metadata CSV** fills available tags for tracks with matching Spotify IDs or ISRCs in the current playlist.
-3. Use **Prepare** to search eligible tracks across every page of the filtered view. Check individual tracks to narrow the batch further. Changing the playlist, search, or filters clears the selection. The button shows the eligible count.
-4. Approve once. While the batch is searching, **Confirm as matches are found** authorizes each track’s best strong match and one fallback as the results come in. You can also wait for all searches to finish and review the exact sources before confirming. The default format preference is FLAC followed by 320 kbps MP3.
-5. Open **Download batches** to monitor progress. A fallback is tried once after a confirmed failure. **Needs attention** lists missing fallbacks, uncertain matches, failed searches and transfer errors. You can review uncertain matches individually.
+Leave the default `./shared` folder empty if you only want to scan the downloads folder. To scan and share another library under Docker, set `LIBRARY_DIR` to an existing absolute path. Docker needs access to all configured folders. Apply folder or slskd setting changes with `make up` once ongoing transfers have finished.
 
-**Pause queue** stops new searches and transfer submissions. Searches already running finish and existing slskd transfers continue.
+The bundled renamer runs automatically and names completed files from their tags using `Artist - Track (Version).ext`. It adds a suffix for filename collisions and retains the original name if usable artist or title tags are missing. Check `make logs SERVICE=download-renamer` for rename results. [Filename rules](https://github.com/yenkz/music-scripts/blob/4067aefedfb5b66058ab9cf6148fb7295bf90298/flatten_music/flatten_music.py)
 
-Search results are metadata matches, not acoustic fingerprints. Duration, bitrate, names and formats can be wrong or missing on a peer’s files. Review is the initial default for this reason. Unknown MP3 bitrate is rejected when a minimum is specified. The FLAC preference does not verify that a file contains a genuine lossless recording.
+## Troubleshooting
 
-## How repeated songs are avoided
+| What you see | What to check |
+| --- | --- |
+| Playlist Bridge won’t open | Start Docker, run `make status`, then check `make logs SERVICE=bridge`. Use `http://127.0.0.1:8765`. |
+| Docker reports a missing or inaccessible mount | Check that the folders from `.env` exist and that Docker can access them. Run `make config` to validate the configuration. |
+| Searches stay queued | Check whether the queue is paused. Open slskd and check its Soulseek connection, or run `make logs SERVICE=slskd`. Check the credentials and disconnect any other client using the same account. |
+| A search finds no suitable file | Check the title and duration in the playlist, then review the quality and search time in **Preferences** and retry. Peer availability, bitrate, and file metadata can affect results. |
+| A confirmed download waits | Check **Download batches** and the slskd dashboard. Active or queued transfers use slots, and peers can have their own upload queues. |
+| Spotify returns 403 or rejects the redirect | Check the developer app owner’s Premium subscription, authorized users, playlist ownership, and the exact callback URI. CSV import works independently of the direct connection. |
+| A CSV won’t import | Extract it if necessary and save it as UTF-8 with a header row. The app accepts up to 100 files at once, with a 20 MB limit per file. |
+| Matching or downloads work for few peers | If your network permits it, check whether you can forward TCP 50300 from your router to the Docker host. [Soulseek connection FAQ](https://www.slsknet.org/news/faq-page) |
 
-All playlists refer to a shared SQLite track record, including its queue state and download history:
+Run `make` to see the available shortcuts. Check logs for credentials, file paths, and personal details before sharing them in a report. [GitHub issues](https://github.com/yenkz/music-download/issues)
 
-- Spotify track ID is the first identity.
-- ISRC links the same recording across different releases or Spotify IDs.
-- Exact normalized title and complete artist list, plus duration within two seconds, provide a conservative fallback. Conflicting known ISRCs are kept separate. Punctuation, case and accents are normalized; live/remix/version qualifiers are retained.
-- A track is claimed atomically before search or submission. Two overlapping playlists cannot queue that record twice.
-- A unique slskd batch ID is saved **before** submission. If an HTTP response is lost or the app restarts, reconciliation uses that same batch ID, preventing another batch from being created.
-- Tagged local files are matched by ISRC or the same conservative metadata rule. Scanning is read-only and does not rename or retag files.
+## Update and back up
 
-The bridge uses the slskd transfer ID to link each completed download to its final filename. Use **Scan local music** to recover links for older downloads or files moved or renamed outside the hook when their tags match.
+Check [GitHub Releases](https://github.com/yenkz/music-download/releases) for upgrades. With a Git checkout, run `git fetch --tags` and check out the tag for the desired release. With a source archive, extract it separately and copy its contents into the existing project folder, including its dotfiles such as `.env.example`. Keep the same project folder and your existing `.env` and data directories so Compose finds the saved state.
 
-This deliberately favors avoiding incorrect merges. Missing IDs and missing duration may leave apparent duplicates distinct. Different recordings of the same song can have different ISRCs. Files downloaded outside this app are recognized only when you scan a configured folder and their tags match.
+- Use `make refresh` for bridge-only updates or changes to its environment variables, then reload the browser. slskd keeps handling its transfers.
+- For slskd updates, shared settings, or mount changes, pause the queue and let active and remotely queued transfers finish in slskd. Bring up the updated stack with `make up` and resume the queue. `make recreate` is available when you need to force-replace the containers. A daemon restart can change your peer queue position.
+- Back up `.env`, `data/app/`, `data/slskd/`, the Compose `slskd-data` volume, and any music or partial downloads you want to retain. Stop the services before taking a filesystem copy of the databases. Keep the backup private because it can contain credentials. `docker compose down -v` deletes the volume that holds live slskd transfer history.
 
-Back up `data/app/library.sqlite3`, `data/slskd` and the Compose `slskd-data` volume. The volume keeps slskd's live SQLite databases inside Docker's Linux VM. On the first `make up` after updating, slskd copies its existing databases from `data/slskd/data` into the volume at startup, keeping the original files as a migration snapshot. If slskd history disappears, an unconfirmed transfer is held instead of downloading again; inspect the transfer in slskd. Collected records remain collected even if a music file is later removed. This first version has no force-redownload or acoustic-fingerprint deduplication feature.
+<details>
+<summary>Upgrade a checkout from before v0.1.0</summary>
 
-## Music folders and concurrency
+On the first startup with the named volume, slskd copies the old databases from `data/slskd/data` into `slskd-data` and keeps the original files as a migration snapshot. Review any transfers whose state is unresolved in the slskd dashboard.
 
-```dotenv
-DOWNLOADS_DIR=./downloads
-INCOMPLETE_DIR=./incomplete
-LIBRARY_DIR=/absolute/path/to/your/authorized/music
-DOWNLOAD_SLOTS=20
-DOWNLOAD_SPEED_LIMIT=100000
-```
+If you customized `data/slskd/slskd.yml`, add the `integrations.scripts.rename_completed_download` entry from the [default config](scripts/slskd.default.yml). For the flat downloads layout, set `transfers.download.destination.subdirectory` to the quoted string `'{}'` and `exists` to `rename`.
 
-Docker gives slskd write access to `DOWNLOADS_DIR` and `INCOMPLETE_DIR`. The bridge mounts `DOWNLOADS_DIR` read-only. `LIBRARY_DIR` defaults to `./shared`, is mounted read-only into both containers, and is **shared to Soulseek peers**. Docker Desktop needs access to all three existing folders before you recreate the containers and run the scan.
-
-New setups save completed downloads directly in `DOWNLOADS_DIR`. To use this layout with an existing `data/slskd/slskd.yml`, set `transfers.download.destination.subdirectory` to the quoted string `'{}'`. With `transfers.download.destination.exists` set to `rename`, slskd gives incoming files a unique name when their filename is already in use.
-
-### Automatic download names
-
-The `download-renamer` service bundles the filename rules from `flatten-music` (formerly `fm`). It renames completed files in place to `Artist - Track (Version).ext` using embedded tags. The version is included when available, and a collision adds a suffix such as `[2]`. Files without usable artist or title tags keep their original names. Both `make up` and `make local` start the service. [Bundled filename rules source](https://github.com/yenkz/music-scripts/blob/4067aefedfb5b66058ab9cf6148fb7295bf90298/flatten_music/flatten_music.py)
-
-For an existing checkout, check `data/slskd/slskd.yml` for `integrations.scripts.rename_completed_download`. If it’s missing, merge the entry into your existing YAML. [Default slskd configuration](scripts/slskd.default.yml)
-
-If you installed the old macOS LaunchAgent, let it finish any pending renames, then unload it before starting the Compose service.
+If the old macOS renamer LaunchAgent is installed, let pending renames finish, then unload it before starting the Compose renamer. Move the plist out of `~/Library/LaunchAgents` so it stays disabled at login.
 
 ```sh
 launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.music-download.rename-completed.plist"
 ```
 
-Move the unloaded plist out of `~/Library/LaunchAgents` so it stays disabled after login. Run `make up` to apply the Compose changes once slskd has finished any active transfers. Check renames with `make logs SERVICE=download-renamer`. The completion hook follows the [slskd script configuration](https://github.com/slskd/slskd/blob/0.26.2/docs/config.md#scripts).
+</details>
 
-slskd 0.26.2 supports two simultaneous searches. The bridge starts the next search as soon as a search worker is free, even while downloads are waiting for slots. Shorter search times in Preferences can finish batches sooner and may miss slower peers. The default is 15 seconds. [slskd source](https://github.com/slskd/slskd/blob/0.26.2/src/slskd/Program.cs#L657)
+## Advanced options
 
-The bridge groups approved files from the same peer into requests of up to five files and can submit to two peers concurrently. It prioritizes peers with no current downloads, using advertised free upload slots to break ties. Each file still uses one transfer slot. The limit in Download preferences works within `DOWNLOAD_SLOTS`, which defaults to 20 and also counts downloads started directly in slskd. When automatic downloads are enabled, strong individual matches can wait as approved downloads until a slot opens. Actual transfer speed depends on peers’ availability and upload queues. The download speed setting is in KiB/s. Downloads and partial files persist in separate host folders. Use a separate Soulseek account if another Soulseek client is already connected, since concurrent logins to one account can disconnect each other. For better reachability, forward router TCP port 50300 to this machine, if your network permits it. Compose pins the daemon to **slskd 0.26.2**. [slskd Docker guide](https://github.com/slskd/slskd/blob/0.26.2/docs/docker.md) · [slskd configuration guide](https://github.com/slskd/slskd/blob/0.26.2/docs/config.md)
+<details>
+<summary>Run the bridge outside Docker on macOS</summary>
 
-## Run the app directly on macOS
+After setup, `make local` runs the bridge in a local Python virtual environment and starts slskd and the renamer in Docker. Stop the Docker bridge first if it already occupies port 8765 (`docker compose stop bridge`). Press Ctrl+C to stop the local bridge and use `make down` to stop the remaining services.
 
-To run the bridge itself outside Docker, complete `make setup` and edit `.env` as described above, then run:
+Native scans use `DOWNLOADS_DIR` by default. Set `MUSIC_DIRS` to a semicolon-separated list to scan other folders in native mode. `LIBRARY_DIR` still defines the separate slskd share.
+
+</details>
+
+<details>
+<summary>Build a local genre catalog</summary>
+
+Imports can fill metadata in the background using a local catalog built from [Beatport snapshots](https://www.kaggle.com/datasets/mcfurland/10-m-beatport-tracks-spotify-audio-features), [Discogs dumps](https://data.discogs.com/), a [MusicBrainz artist extract](https://github.com/aydearcas/Soundlore/tree/main/sources), and verified Bandcamp metadata CSVs. Include the sources you have. Beatport also accepts the ZIP containing `bp_track.csv`.
 
 ```sh
-make local
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m app.genre_catalog \
+  --beatport snapshots/bp_track.csv snapshots/bp_genre.csv snapshots/bp_subgenre.csv \
+  --discogs snapshots/discogs_masters.xml.gz \
+  --musicbrainz snapshots/artist_genres_extract.jsonl.gz snapshots/musicbrainz_genres.json \
+  --bandcamp-csv snapshots/verified-bandcamp-styles.csv
 ```
 
-Do not also run the `bridge` container on the same port. The script creates a Python virtual environment and uses the same `.env`. Native scans use `DOWNLOADS_DIR` by default. To include external music, set `MUSIC_DIRS` to a semicolon-separated list containing the downloads and library folders. `LIBRARY_DIR` controls Docker mounts. Python 3.11 or newer is required. OAuth tokens are saved locally with mode 0600; app data folders use mode 0700. `.env`, databases and downloads are excluded from Git and the Docker build context.
+The command replaces `data/app/genre-catalog.sqlite3`, so pass all sources you want in the finished catalog. Pass `--bandcamp-csv` once per verified CSV. Optional online lookups can fill remaining gaps via recording IDs. Set `APPLE_MUSIC_DEVELOPER_TOKEN` and, optionally, `APPLE_MUSIC_STOREFRONT` (defaults to `us`), or set `GENRE_LOOKUP_DEEZER=true`. Restart the bridge after changing those settings. [Apple Music ISRC lookup](https://developer.apple.com/documentation/applemusicapi/get-multiple-catalog-songs-by-isrc)
 
-## Troubleshooting and checks
+</details>
 
-```sh
-make status
-make logs SERVICE=slskd
-make logs SERVICE=bridge
-make config
-make test
-```
-
-Queued searches wait for slskd to connect and log in to Soulseek. If it stays offline, check the network credentials and logs. If Spotify returns 403, check the dashboard’s authorized users, Premium and playlist ownership; CSV import remains available. A full transfer queue can delay approved downloads. Bulk searches can continue while transfers wait. Automatic matching respects settings at search time; re-search a review result after changing quality to replace its candidates.
-
-Open **Download batches** to check search and transfer progress. Individual searches use **Review matches** unless you enable individual automatic downloads in Preferences. The bridge converts its search time to milliseconds for slskd 0.26. [slskd timeout report](https://github.com/slskd/slskd/issues/1820)
-
-The tests cover CSV and Spotify schemas, Liked Songs pagination, metadata filters, quality ranking, local-library lookup, and queue recovery. The bulk tests verify that searches wait for confirmation and a fallback waits for a terminal failure. Tests use mocked Spotify and Soulseek services.
-
-## Alternatives explored
-
-| Tool | Fit |
-| --- | --- |
-| [Sockseek](https://github.com/fiso64/sockseek), formerly slsk-batchdl / sldl | Closest ready-made alternative: direct Spotify/CSV input, ranking, and local library skipping; useful if a command line workflow is sufficient. It connects to Soulseek itself. |
-| [slskd](https://github.com/slskd/slskd) | The transfer daemon used here: browser UI, API, persistent downloads and Docker support. Playlist import and cross-playlist identity are handled by this app. |
-| [Soularr](https://github.com/mrusse/soularr) with Lidarr | Connects Lidarr’s wanted albums to slskd; fits an album-focused library and adds a larger stack than this playlist-focused app needs. |
-| [Exportify](https://exportify.app/) | Metadata export fallback, then CSV import here. |
-
-Sockseek is the simplest alternative to maintaining this app. This app adds a local browser workflow around your requested slskd backend and a single database for overlapping playlists.
+Development and verification notes are in [AGENTS.md](AGENTS.md).
