@@ -14,8 +14,8 @@
     <div class="sidebar-heading">PLAYLISTS <span id="playlist-count">0</span></div>
     <div id="playlists" class="playlist-nav"><p class="sidebar-empty">Your imported playlists<br>will live here.</p></div>
     <div class="sidebar-footer">
-      <button id="scan-library" class="nav-item"><span>⌕</span> Scan local music</button>
-      <button id="open-settings" class="nav-item"><span>⚙</span> Preferences</button>
+      <button id="scan-library" class="nav-item" aria-label="Scan local music"><span>⌕</span> Scan local music</button>
+      <button id="open-settings" class="nav-item" aria-label="Preferences"><span>⚙</span> Preferences</button>
       <div class="connection"><span class="dot" id="slskd-dot"></span><span id="slskd-state">Checking slskd…</span><a href="http://127.0.0.1:5030" target="_blank" rel="noreferrer" aria-label="Open slskd">↗</a></div>
     </div>
   </aside>
@@ -29,23 +29,114 @@
       <div><span>Duplicates avoided</span><strong id="stat-duplicates">0</strong><small>Shared between playlists</small></div>
     </section>
     <section class="imports" aria-label="Import playlists">
-      <article class="import-card"><div class="card-title"><span class="source-icon spotify-icon">◉</span><div><h2>Import from Spotify</h2><p>Your playlists, with one connection.</p></div><button id="spotify-connect" class="button compact">Connect</button></div>
-        <form id="spotify-form"><label class="sr-only" for="spotify-url">Spotify playlist URL</label><input id="spotify-url" placeholder="Paste a Spotify playlist link…" required><button class="button primary" type="submit">Import <span>↗</span></button></form>
-        <div class="import-foot"><button id="spotify-browse" class="text-button">Browse my playlists</button><span id="spotify-state">Login required</span></div>
+      <article class="import-card">
+        <div class="card-title"><span class="source-icon spotify-icon">◉</span><div><h2>Import from Spotify</h2><p id="spotify-state">Connect Spotify to import your music.</p></div><button id="spotify-connect" class="button compact">Connect</button></div>
+        <div class="liked-import">
+          <span class="liked-icon" aria-hidden="true">♥</span>
+          <div><strong>Liked Songs</strong><p id="liked-progress" role="status"></p></div>
+          <button id="spotify-liked" class="button primary compact">Import Liked Songs</button>
+        </div>
+        <form id="spotify-form"><label class="sr-only" for="spotify-url">Spotify playlist URL</label><input id="spotify-url" placeholder="Paste a playlist link…" required maxlength="1000"><button class="button compact" type="submit">Import playlist</button></form>
+        <div class="import-foot"><button id="spotify-browse" class="text-button" disabled>Browse my playlists</button></div>
       </article>
       <article class="import-card"><div class="card-title"><span class="source-icon csv-icon">↥</span><div><h2>Import playlist CSVs</h2><p>A reliable fallback. No API access needed.</p></div></div>
         <label class="drop-zone" id="drop-zone" for="csv-files"><span>＋</span><div><b>Choose CSV files</b> or drop them here<small>Exportify format · multiple playlists welcome</small></div></label><input id="csv-files" type="file" accept=".csv,text/csv" multiple class="sr-only">
-        <div class="import-foot"><a href="https://exportify.net/" target="_blank" rel="noreferrer">Open Exportify ↗</a><span>Spotify IDs + ISRC supported</span></div>
+        <div class="import-foot"><a href="https://exportify.app/" target="_blank" rel="noreferrer">Open Exportify ↗</a><span>Playlist and Liked Songs CSVs</span></div>
       </article>
     </section>
     <section class="library-section">
-      <div class="library-heading"><div><h2 id="view-title">Your library</h2><p id="view-description">One track library, shared by every playlist.</p></div><div class="queue-actions"><button id="pause-queue" class="button">Pause queue</button><button id="queue-all" class="button primary">Find missing tracks <span>→</span></button></div></div>
-      <div class="toolbar"><div class="filters" role="group" aria-label="Filter tracks"><button class="filter active" data-status="">All tracks</button><button class="filter" data-status="review">Review matches <span id="review-count">0</span></button><button class="filter" data-status="downloaded">Collected</button><button class="filter" data-status="not_found">Not found</button><button class="filter" data-status="failed">Failed</button></div><label class="search"><span>⌕</span><input id="search" type="search" placeholder="Find a track or artist…" aria-label="Search library"></label></div>
-      <div id="queue-note" class="queue-note">Automatic downloading is off. Open Review matches to choose a file, or enable Download strong matches automatically in Preferences.</div>
-      <div class="selection-toolbar"><div><strong id="selection-count" role="status" aria-live="polite">0 tracks selected</strong><small>Selection stays across pages and filters.</small></div><div class="selection-actions"><button id="select-artists" class="button compact">Select artists</button><button id="clear-selection" class="text-button" disabled>Clear selection</button><button id="find-selected" class="button compact" disabled>Find selected</button><button id="review-selected" class="button primary compact" disabled>Review selected</button></div></div>
-      <div class="table-wrap"><table><thead><tr><th class="selection-col"><input id="select-page" type="checkbox" aria-label="Select all tracks on this page"></th><th class="number-col">#</th><th>TRACK / ARTIST</th><th class="album-col">ALBUM</th><th>LENGTH</th><th>STATUS</th><th class="action-col"></th></tr></thead><tbody id="tracks"></tbody></table></div>
+      <div class="library-heading">
+        <div><h2 id="view-title">Your library</h2><p id="view-description">One track library, shared by every playlist.</p></div>
+        <div class="queue-actions"><button id="view-bulk" class="button" hidden>Download batches</button><button id="queue-all" class="button primary" disabled>Prepare downloads</button></div>
+      </div>
+      <div class="toolbar">
+        <div class="filters" role="group" aria-label="Track status"><button class="filter active" data-status="">All tracks</button><button class="filter" data-status="review">Review matches <span id="review-count">0</span></button><button class="filter" data-status="downloaded">Collected</button><button class="filter" data-status="not_found">Not found</button><button class="filter" data-status="failed">Failed</button></div>
+        <div class="search-controls"><label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" maxlength="500" placeholder="Search library…" aria-label="Search library"></label><button id="open-filters" class="button compact filter-toggle" type="button" aria-expanded="false" aria-controls="filter-panel"><span class="filter-toggle-icon" aria-hidden="true"></span>Filters <span id="track-filter-count" hidden></span></button></div>
+      </div>
+      <section id="filter-panel" class="filter-panel" aria-labelledby="filter-heading" hidden>
+        <form id="metadata-filters">
+          <div class="filter-panel-heading">
+            <h3 id="filter-heading">Track filters</h3>
+            <button type="button" id="close-filters" class="icon-button" aria-label="Close filters">×</button>
+          </div>
+          <div class="filter-fields">
+            <fieldset class="facet artist-facet">
+              <legend>Artists</legend>
+              <input id="artist-input" type="search" placeholder="Search artists" aria-label="Find an artist" aria-controls="artist-choices" maxlength="200" autocomplete="off">
+              <div id="artist-picker" class="artist-picker" hidden>
+                <p id="artist-feedback" class="facet-note" role="status" hidden></p>
+                <ul id="artist-choices" aria-label="Matching artists"></ul>
+              </div>
+              <div id="draft-artists" class="tag-list"></div>
+            </fieldset>
+            <fieldset class="facet genre-facet">
+              <legend>Genre or style</legend>
+              <div class="genre-fields">
+                <label>Include<input name="genre" maxlength="2000" placeholder="House, techno"></label>
+                <label>Exclude<input name="exclude_genre" maxlength="2000" placeholder="Pop, rock, metal"></label>
+              </div>
+              <div class="tag-list genre-shortcuts" aria-label="Quick genre exclusions">
+                <button type="button" data-genre="pop" aria-label="Exclude pop" class="tag">Pop</button><button type="button" data-genre="rock" aria-label="Exclude rock" class="tag">Rock</button><button type="button" data-genre="metal" aria-label="Exclude metal" class="tag">Metal</button>
+              </div>
+              <label class="check-label"><input name="keep_unknown_genre" type="checkbox" checked> Keep untagged tracks when excluding genres</label>
+              <p id="genre-coverage" class="facet-note"></p>
+            </fieldset>
+            <fieldset class="facet">
+              <legend>Release year</legend>
+              <div class="filter-range">
+                <label><span>From</span><input name="year_from" type="number" min="1000" max="9999" aria-label="Release year from" placeholder="Any"></label>
+                <label><span>To</span><input name="year_to" type="number" min="1000" max="9999" aria-label="Release year to" placeholder="Any"></label>
+              </div>
+            </fieldset>
+            <fieldset class="facet">
+              <legend>BPM</legend>
+              <div class="filter-range">
+                <label><span>Min</span><input name="bpm_from" type="number" min="0.01" step="any" aria-label="Minimum BPM" placeholder="Any"></label>
+                <label><span>Max</span><input name="bpm_to" type="number" min="0.01" step="any" aria-label="Maximum BPM" placeholder="Any"></label>
+              </div>
+              <label class="check-label"><input name="keep_unknown_bpm" type="checkbox" checked> Keep tracks with unknown BPM</label>
+              <p id="bpm-coverage" class="facet-note"></p>
+            </fieldset>
+          </div>
+          <p id="filter-error" class="review-error" role="alert" hidden></p>
+          <div class="filter-panel-actions">
+            <div id="metadata-upload" class="metadata-upload" hidden>
+              <button id="open-metadata-csv" class="text-button" type="button" aria-describedby="metadata-upload-status">Add metadata CSV</button>
+              <input id="metadata-csv" type="file" accept=".csv,text/csv" hidden>
+              <p id="metadata-upload-status" class="facet-note" role="status"></p>
+            </div>
+            <div class="filter-actions">
+              <button id="reset-filter-draft" class="text-button" type="button">Reset filters</button>
+              <button class="button primary compact" type="submit">Apply filters</button>
+            </div>
+          </div>
+        </form>
+      </section>
+      <div id="applied-filters" class="applied-filters" aria-label="Applied filters" hidden></div>
+      <p id="metadata-coverage" class="filter-note" role="status" hidden></p>
+      <div id="queue-note" class="queue-note" hidden></div>
+      <div id="batch-banner" class="batch-banner" hidden>
+        <div><strong id="batch-banner-name"></strong><p id="batch-banner-state" role="status"></p></div>
+        <button id="open-batch" class="button compact">View batch</button>
+      </div>
+      <div id="selection-toolbar" class="selection-toolbar" hidden><strong id="selection-count" role="status">0 selected</strong><button id="clear-selection" class="text-button">Clear selection</button></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th class="selection-col"><input id="select-page" type="checkbox" aria-label="Select all tracks on this page"></th>
+            <th class="number-col">#</th>
+            <th>TRACK / ARTIST</th>
+            <th class="album-col">ALBUM</th>
+            <th class="genre-col">GENRE</th>
+            <th class="length-col">LENGTH</th>
+            <th>STATUS</th>
+            <th class="action-col"></th>
+          </tr></thead>
+          <tbody id="tracks"></tbody>
+        </table>
+      </div>
       <div id="empty-state" class="empty-state"><div class="record"><span></span></div><h3>A collection starts with a playlist.</h3><p>Connect Spotify or drop an Exportify CSV above.<br>Tracks shared across playlists will be kept together.</p></div>
-      <div class="table-footer"><span id="table-count">0 tracks</span><div><button id="retry-all" class="text-button">Retry missing / failed</button><button id="previous" class="button compact">←</button><button id="next" class="button compact">→</button></div></div>
+      <div class="table-footer"><span id="table-count">0 tracks</span><div><button id="pause-queue" class="text-button">Pause queue</button><button id="previous" class="button compact" aria-label="Previous track page">←</button><button id="next" class="button compact" aria-label="Next track page">→</button></div></div>
     </section>
     <footer>Playlist metadata comes from Spotify or your CSVs. Transfers run through slskd. <span>Download only music you’re authorized to obtain.</span></footer>
   </main>
@@ -54,12 +145,24 @@
       <div class="form-grid"><label>Minimum MP3 bitrate<select name="min_bitrate"><option value="320">320 kbps</option><option value="256">256 kbps</option><option value="192">192 kbps</option><option value="0">Any bitrate</option></select></label><label>Duration tolerance (seconds)<input name="duration_tolerance" type="number" min="1" max="30" required></label></div>
       <div class="form-grid"><label>Search time (seconds)<input name="search_seconds" type="number" min="5" max="60" required></label><label>Parallel searches<select name="search_workers"><option value="1">1</option><option value="2">2</option></select></label></div>
       <label>Maximum queued / active transfers<input name="max_inflight" type="number" min="1" max="200" required><small>slskd has a separate limit of 20 simultaneous downloads by default.</small></label>
-      <label class="switch-label"><input name="auto_download" type="checkbox"><span><b>Download strong matches automatically</b><small>Requires title, primary artist, version, and duration matches. Other results stay in review.</small></span></label>
+      <label class="switch-label"><input name="auto_download" type="checkbox"><span><b>Auto-download strong matches from individual searches</b><small>Requires title, primary artist, version, and duration matches. Bulk downloads require one confirmation.</small></span></label>
       <div class="settings-info"><b>Spotify setup</b><p>Set your Client ID in <code>.env</code> and register this redirect URI in the Spotify developer dashboard:</p><code id="redirect-uri"></code><p>PKCE login uses no client secret.</p><b>Local music folders</b><p id="music-dirs"></p></div>
       <div class="dialog-actions"><button id="spotify-disconnect" class="text-button" type="button">Disconnect Spotify</button><button class="button primary" type="submit">Save preferences</button></div>
     </form></dialog>
   <dialog id="matches-dialog" class="dialog matches-dialog"><div class="dialog-heading"><div><div class="eyebrow">CHOOSE YOUR FILE</div><h2 id="match-title">Review matches</h2><p id="match-artist"></p></div><button class="close-dialog icon-button" aria-label="Close">×</button></div><p class="match-hint">Filenames and duration help identify a match; audio content is not verified.</p><div id="matches"></div></dialog>
-  <dialog id="artists-dialog" class="dialog" aria-labelledby="artists-title"><div class="dialog-heading"><div><div class="eyebrow">BUILD YOUR SELECTION</div><h2 id="artists-title">Select artists</h2></div><button class="close-dialog icon-button" aria-label="Close">×</button></div><p id="artists-scope" class="match-hint"></p><input id="artist-search" type="search" placeholder="Find artists…" aria-label="Search artists"><div id="artist-list" class="artist-list"></div><div class="dialog-actions"><span id="artist-selection-count">0 artists selected</span><button id="add-artists" class="button primary" disabled>Add tracks to selection</button></div></dialog>
-  <dialog id="batch-review-dialog" class="dialog matches-dialog" aria-labelledby="batch-review-title"><div class="dialog-heading"><div><div class="eyebrow">CHOOSE YOUR FILES</div><h2 id="batch-review-title">Review selected tracks</h2><p id="batch-review-summary"></p></div><button class="close-dialog icon-button" aria-label="Close">×</button></div><p class="match-hint">Choose one file per track, then download your chosen files together.</p><div id="batch-matches"></div><div class="dialog-actions batch-review-actions"><span id="batch-chosen-count" role="status" aria-live="polite">0 files chosen</span><button id="download-selected" class="button primary" disabled>Download chosen files</button></div></dialog>
+  <dialog id="bulk-dialog" class="dialog matches-dialog" aria-labelledby="bulk-title">
+    <div class="dialog-heading"><div><h2 id="bulk-title">Download batch</h2><p id="bulk-summary" role="status"></p></div><button class="close-dialog icon-button" aria-label="Close">×</button></div>
+    <label id="bulk-switch-label" class="bulk-switch" hidden>Batch<select id="bulk-switch"></select></label>
+    <div class="bulk-overview">
+      <progress id="bulk-progress" aria-label="Track searches completed"></progress>
+      <p id="bulk-notes"></p>
+      <p id="bulk-warning-summary" hidden></p>
+    </div>
+    <p id="bulk-error" class="review-error" role="alert" hidden></p>
+    <div class="bulk-list-heading"><h3>Sources</h3><label class="check-label"><input id="bulk-attention" type="checkbox"> Needs attention <span id="bulk-attention-count"></span></label></div>
+    <div id="bulk-matches" class="bulk-matches"></div>
+    <div class="bulk-pagination"><span id="bulk-page-count"></span><button id="bulk-previous" class="button compact" aria-label="Previous batch page">←</button><button id="bulk-next" class="button compact" aria-label="Next batch page">→</button></div>
+    <div class="dialog-actions bulk-actions"><button id="bulk-cancel" class="text-button">Cancel preparation</button><button id="bulk-confirm" class="button primary" disabled>Confirm downloads</button></div>
+  </dialog>
   <dialog id="browse-dialog" class="dialog"><div class="dialog-heading"><h2>Your Spotify playlists</h2><button class="close-dialog icon-button" aria-label="Close">×</button></div><div id="spotify-playlists"></div></dialog>
 </body></html>

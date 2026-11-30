@@ -55,11 +55,13 @@ def scan_library(db, roots):
         for row in conn.execute('SELECT path FROM local_files').fetchall():
             if row['path'] not in paths and not Path(row['path']).is_file():
                 conn.execute('DELETE FROM local_files WHERE path=?', (row['path'],))
-        rows = conn.execute("SELECT * FROM tracks WHERE status IN ('ready','pending','review','not_found','failed')").fetchall()
+        matchable = "('ready','pending','review','not_found','failed','approved')"
+        rows = conn.execute('SELECT * FROM tracks WHERE status IN '+matchable).fetchall()
         for row in rows:
             item = db.decode(row)
             track = Track(item['title'], item['artists'], item['album'], item['duration_ms'], item['spotify_id'], item['isrc'])
             local = db.local_match(conn, track)
             if local:
-                matched += conn.execute("UPDATE tracks SET status='downloaded',local_path=?,progress=100,error=NULL WHERE id=? AND status IN ('ready','pending','review','not_found','failed')", (local, item['id'])).rowcount
+                matched += conn.execute("UPDATE tracks SET status='downloaded',local_path=?,progress=100,error=NULL WHERE id=? AND status IN "+matchable,
+                    (local, item['id'])).rowcount
     return {'indexed': indexed, 'untagged': untagged, 'errors': errors, 'matched': matched, 'warnings': warnings}

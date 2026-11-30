@@ -1,15 +1,75 @@
+import hashlib
 import json
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .models import Track
+from .models import Track, TrackScope, genre_tags, normalize
 
 
 DEFAULT_SETTINGS = {'quality': 'flac_mp3', 'min_bitrate': 320, 'duration_tolerance': 5,
                     'search_seconds': 15, 'search_workers': 2, 'max_inflight': 40,
                     'auto_download': False, 'queue_running': False}
+ACTIVE_TRANSFERS = "('submitting','queued','downloading')"
+NO_FALLBACK_WARNING = 'No strong fallback was found.'
+BULK_ATTENTION = '''(error IS NOT NULL OR bulk_warning IS NOT NULL OR status IN ('not_found','failed','skipped')
+    OR (status='review' AND (bulk_best IS NULL OR bulk_fallback IS NULL)))'''
+
+
+def track_conditions(scope):
+    conditions, args = ['1=1'], []
+    if scope.playlist_id is not None:
+        conditions.append('t.id IN (SELECT track_id FROM playlist_tracks WHERE playlist_id=?)')
+        args.append(scope.playlist_id)
+    if scope.status:
+        conditions.append('t.status=?')
+        args.append(scope.status)
+    if scope.query:
+        conditions.append('(t.title LIKE ? OR t.artist LIKE ?)')
+        args.extend(['%'+scope.query+'%'] * 2)
+    for field in ('title', 'album'):
+        if term := getattr(scope, field).strip().casefold():
+            conditions.append(f'instr(casefold_text(t.{field}), ?) > 0')
+            args.append(term)
+    artists = [key for name in scope.artist.split(';') if (key := normalize(name))]
+    if artists:
+        conditions.append('EXISTS (SELECT 1 FROM json_each(t.artists) WHERE normalize_text(value) IN (SELECT value FROM json_each(?)))')
+        args.append(json.dumps(artists))
+    if scope.duration_from is not None or scope.duration_to is not None:
+        conditions.append('t.duration_ms > 0')
+        # Match the rounded seconds shown in the track table.
+        if scope.duration_from is not None:
+            conditions.append('t.duration_ms >= ?')
+            args.append(scope.duration_from * 1000 - 500)
+        if scope.duration_to is not None:
+            conditions.append('t.duration_ms < ?')
+            args.append(scope.duration_to * 1000 + 500)
+    for field, lower, upper in (('release_year', scope.year_from, scope.year_to), ('bpm', scope.bpm_from, scope.bpm_to)):
+        bounds = []
+        for operator, bound in (('>=', lower), ('<=', upper)):
+            if bound is not None:
+                bounds.append(f't.{field}{operator}?')
+                args.append(bound)
+        if bounds:
+            keep_missing = scope.include_unknown or (field == 'bpm' and scope.keep_unknown_bpm)
+            missing = f' OR t.{field} IS NULL' if keep_missing else ''
+            conditions.append('('+' AND '.join(bounds)+missing+')')
+    included, excluded = genre_tags(scope.genre), genre_tags(scope.exclude_genre)
+    if included or excluded:
+        matches = '''EXISTS (SELECT 1 FROM json_each(t.genres) g, json_each(?) term
+            WHERE instr(' ' || normalize_text(g.value) || ' ', ' ' || term.value || ' ') > 0)'''
+        tagged = []
+        if included:
+            tagged.append(matches)
+            args.append(json.dumps([normalize(genre) for genre in included]))
+        if excluded:
+            tagged.extend(('json_array_length(t.genres)>0', 'NOT '+matches))
+            args.append(json.dumps([normalize(genre) for genre in excluded]))
+        keep_missing = scope.include_unknown or (scope.keep_unknown_genre and not included)
+        missing = ' OR json_array_length(t.genres)=0' if keep_missing else ''
+        conditions.append('('+' AND '.join(tagged)+missing+')')
+    return ' AND '.join(conditions), args
 
 
 class Database:
@@ -42,7 +102,24 @@ class Database:
                     path TEXT PRIMARY KEY, metadata_key TEXT NOT NULL, isrc TEXT NOT NULL,
                     duration_ms INTEGER NOT NULL, mtime REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS local_metadata ON local_files(metadata_key);
+                CREATE TABLE IF NOT EXISTS bulk_batches (
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, created_at REAL NOT NULL, confirmed_count INTEGER);
             ''')
+            db.execute('BEGIN IMMEDIATE')
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(tracks)')}
+            additions = {'release_year': 'INTEGER', 'genres': "TEXT NOT NULL DEFAULT '[]'", 'bpm': 'REAL',
+                         'review_only': 'INTEGER NOT NULL DEFAULT 0', 'bulk_batch_id': 'INTEGER REFERENCES bulk_batches(id)',
+                         'bulk_best': 'TEXT', 'bulk_fallback': 'TEXT', 'bulk_warning': 'TEXT',
+                         'bulk_search': 'INTEGER NOT NULL DEFAULT 0'}
+            for name, definition in additions.items():
+                if name not in columns:
+                    db.execute(f'ALTER TABLE tracks ADD COLUMN {name} {definition}')
+            db.execute('CREATE INDEX IF NOT EXISTS tracks_bulk ON tracks(bulk_batch_id, id)')
+            bulk_columns = {row['name'] for row in db.execute('PRAGMA table_info(bulk_batches)')}
+            if 'approve_remaining' not in bulk_columns:
+                db.execute('ALTER TABLE bulk_batches ADD COLUMN approve_remaining INTEGER NOT NULL DEFAULT 0')
+                db.execute('''UPDATE tracks SET bulk_search=1 WHERE status IN ('pending','searching') AND bulk_batch_id IN
+                    (SELECT id FROM bulk_batches WHERE confirmed_count IS NULL)''')
 
     def recover_interrupted_searches(self):
         with self.connect() as db:
@@ -52,6 +129,8 @@ class Database:
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
+        db.create_function('normalize_text', 1, normalize, deterministic=True)
+        db.create_function('casefold_text', 1, str.casefold, deterministic=True)
         db.execute('PRAGMA foreign_keys=ON')
         try:
             with db:
@@ -66,6 +145,10 @@ class Database:
     def set_settings(self, values: dict):
         with self.connect() as db:
             db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', [(k, json.dumps(v)) for k, v in values.items()])
+
+    @staticmethod
+    def resume_queue(db):
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('queue_running','true')")
 
     @staticmethod
     def local_match(db, track: Track):
@@ -101,11 +184,19 @@ class Database:
                 if existing:
                     track_id = existing['id']
                     duplicates += 1
-                    db.execute("UPDATE tracks SET spotify_id=CASE WHEN spotify_id='' THEN ? ELSE spotify_id END, isrc=CASE WHEN isrc='' THEN ? ELSE isrc END WHERE id=?", (track.spotify_id, track.isrc.upper(), track_id))
+                    genres = genre_tags(json.loads(existing['genres']) + track.genres)
+                    db.execute('''UPDATE tracks SET spotify_id=CASE WHEN spotify_id='' THEN ? ELSE spotify_id END,
+                        isrc=CASE WHEN isrc='' THEN ? ELSE isrc END,
+                        duration_ms=CASE WHEN duration_ms=0 THEN ? ELSE duration_ms END,
+                        release_year=COALESCE(release_year, ?), genres=?, bpm=COALESCE(bpm, ?) WHERE id=?''',
+                        (track.spotify_id, track.isrc.upper(), track.duration_ms, track.release_year, json.dumps(genres), track.bpm, track_id))
                 else:
                     path = self.local_match(db, track)
-                    cursor = db.execute('INSERT INTO tracks(title,artist,artists,album,duration_ms,spotify_id,isrc,metadata_key,status,local_path,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-                        (track.title, track.artist, json.dumps(track.artists), track.album, track.duration_ms, track.spotify_id, track.isrc.upper(), track.metadata_key, 'downloaded' if path else 'ready', path, time.time()))
+                    cursor = db.execute('''INSERT INTO tracks(title,artist,artists,album,duration_ms,spotify_id,isrc,metadata_key,status,
+                        local_path,updated_at,release_year,genres,bpm) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                        (track.title, track.artist, json.dumps(track.artists), track.album, track.duration_ms, track.spotify_id,
+                         track.isrc.upper(), track.metadata_key, 'downloaded' if path else 'ready', path, time.time(),
+                         track.release_year, json.dumps(track.genres), track.bpm))
                     track_id = cursor.lastrowid
                     new += 1
                 for kind, value in track.identities():
@@ -113,12 +204,34 @@ class Database:
                 db.execute('INSERT OR IGNORE INTO playlist_tracks VALUES (?,?,?)', (playlist_id, track_id, position))
         return {'playlist_id': playlist_id, 'name': name, 'new': new, 'duplicates': duplicates, 'skipped': skipped}
 
+    def enrich_spotify_tracks(self, tracks: list[Track], playlist_id=None):
+        updated = set()
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for track in tracks:
+                existing = None
+                for kind, value in track.identities():
+                    existing = db.execute('''SELECT t.id,t.genres,t.bpm,t.release_year FROM identities i JOIN tracks t ON t.id=i.track_id
+                        WHERE i.kind=? AND i.value=? AND (? IS NULL OR EXISTS (SELECT 1 FROM playlist_tracks pt
+                            WHERE pt.playlist_id=? AND pt.track_id=t.id))''', (kind, value, playlist_id, playlist_id)).fetchone()
+                    if existing:
+                        break
+                if existing:
+                    genres = genre_tags(json.loads(existing['genres']) + track.genres)
+                    bpm = existing['bpm'] or track.bpm
+                    year = existing['release_year'] or track.release_year
+                    if (json.loads(existing['genres']), existing['bpm'], existing['release_year']) != (genres, bpm, year):
+                        db.execute('UPDATE tracks SET genres=?, bpm=?, release_year=? WHERE id=?',
+                                   (json.dumps(genres), bpm, year, existing['id']))
+                        updated.add(existing['id'])
+        return len(updated)
+
     @staticmethod
     def decode(row):
         if row is None:
             return None
         result = dict(row)
-        for key in ('artists', 'candidates', 'selected'):
+        for key in ('artists', 'candidates', 'selected', 'genres', 'bulk_best', 'bulk_fallback'):
             if key in result:
                 result[key] = json.loads(result[key]) if result[key] else None
         return result
@@ -127,47 +240,83 @@ class Database:
         with self.connect() as db:
             return self.decode(db.execute('SELECT * FROM tracks WHERE id=?', (track_id,)).fetchone())
 
-    def update(self, track_id, **values):
-        allowed = {'status', 'candidates', 'selected', 'batch_id', 'search_id', 'progress', 'error', 'local_path'}
+    def update(self, track_id, *, active_batch=None, **values):
+        allowed = {'status', 'candidates', 'selected', 'batch_id', 'search_id', 'progress', 'error', 'local_path',
+                   'bulk_best', 'bulk_fallback', 'bulk_warning'}
         if not values or not values.keys() <= allowed:
             raise ValueError('Invalid track update')
-        for key in ('candidates', 'selected'):
+        for key in ('candidates', 'selected', 'bulk_best', 'bulk_fallback'):
             if key in values:
                 values[key] = json.dumps(values[key]) if values[key] is not None else None
         values['updated_at'] = time.time()
+        condition, args = 'id=?', [track_id]
+        if active_batch is not None:
+            condition += f' AND batch_id=? AND status IN {ACTIVE_TRANSFERS}'
+            args.append(active_batch)
         with self.connect() as db:
-            db.execute('UPDATE tracks SET ' + ','.join(k+'=?' for k in values) + ' WHERE id=?', (*values.values(), track_id))
+            db.execute('UPDATE tracks SET ' + ','.join(k+'=?' for k in values) + ' WHERE '+condition, (*values.values(), *args))
 
     def claim(self, track_id, from_statuses, to_status) -> bool:
         with self.connect() as db:
-            return db.execute('UPDATE tracks SET status=?,updated_at=? WHERE id=? AND status IN (' + ','.join('?' for _ in from_statuses) + ')', (to_status, time.time(), track_id, *from_statuses)).rowcount == 1
+            return db.execute('''UPDATE tracks SET status=?, updated_at=?,
+                bulk_search=CASE ? WHEN 'skipped' THEN 0 WHEN 'pending' THEN EXISTS
+                    (SELECT 1 FROM bulk_batches WHERE id=tracks.bulk_batch_id AND confirmed_count IS NULL) ELSE bulk_search END
+                WHERE id=? AND status IN (''' + ','.join('?' for _ in from_statuses) + ')',
+                (to_status, time.time(), to_status, track_id, *from_statuses)).rowcount == 1
 
-    def claim_next(self):
+    def claim_next(self, *, review_only=False):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute("SELECT * FROM tracks WHERE status='pending' ORDER BY id LIMIT 1").fetchone()
+            row = db.execute("SELECT * FROM tracks WHERE status='pending' AND (?=0 OR review_only=1) ORDER BY id LIMIT 1",
+                (review_only,)).fetchone()
             if row:
                 db.execute("UPDATE tracks SET status='searching',error=NULL,updated_at=? WHERE id=?", (time.time(), row['id']))
             return self.decode(row)
 
-    def queue(self, playlist_id=None, retry=False, track_ids=None):
+    def finish_search(self, track_id, *, status, candidates=(), search_id=None, error=None):
+        strong = [item for item in candidates if item['strong']]
+        best = strong[0] if strong else None
+        fallback = next((item for item in strong[1:] if item['username'] != best['username']), None)
+        if fallback is None and len(strong) > 1:
+            fallback = strong[1]
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            track = db.execute('''SELECT t.bulk_batch_id, t.review_only, t.bulk_search, b.approve_remaining
+                FROM tracks t LEFT JOIN bulk_batches b ON b.id=t.bulk_batch_id WHERE t.id=? AND t.status='searching' ''',
+                (track_id,)).fetchone()
+            if track is None:
+                return False
+            approved = bool(best and track['bulk_search'] and track['approve_remaining'])
+            best_json = json.dumps(best) if best else None
+            db.execute('''UPDATE tracks SET status=?, candidates=?, search_id=?, error=?, bulk_search=0,
+                bulk_best=?, bulk_fallback=?, selected=?, bulk_warning=?, updated_at=? WHERE id=?''',
+                ('approved' if approved else status, json.dumps(candidates), search_id, error, best_json,
+                 json.dumps(fallback) if fallback else None, best_json if approved else None,
+                 NO_FALLBACK_WARNING if approved and not fallback else None, time.time(), track_id))
+            if approved:
+                db.execute('UPDATE bulk_batches SET confirmed_count=confirmed_count+1 WHERE id=?', (track['bulk_batch_id'],))
+            return status == 'review' and bool(best) and not track['review_only'] and not approved
+
+    def queue(self, playlist_id=None, retry=False, track_ids=None, *, scope=None, review_only=False):
         statuses = ('ready', 'not_found', 'failed') if retry else ('ready',)
         if track_ids is not None:
             if not track_ids:
                 return 0
             if retry:
                 statuses += ('skipped',)
+        condition, args = track_conditions(scope or TrackScope(playlist_id=playlist_id))
+        condition += ' AND t.status IN (' + ','.join('?' for _ in statuses) + ')'
+        args.extend(statuses)
+        if track_ids is not None:
+            condition += ' AND t.id IN (SELECT value FROM json_each(?))'
+            args.append(json.dumps(track_ids))
         with self.connect() as db:
-            condition = 'status IN (' + ','.join('?' for _ in statuses) + ')'
-            args = list(statuses)
-            if playlist_id is not None:
-                condition += ' AND id IN (SELECT track_id FROM playlist_tracks WHERE playlist_id=?)'
-                args.append(playlist_id)
-            if track_ids is not None:
-                condition += ' AND id IN (SELECT value FROM json_each(?))'
-                args.append(json.dumps(track_ids))
-            count = db.execute("UPDATE tracks SET status='pending',error=NULL,batch_id=NULL,selected=NULL,progress=0,updated_at=? WHERE " + condition, (time.time(), *args)).rowcount
-        self.set_settings({'queue_running': True})
+            count = db.execute('''UPDATE tracks AS t SET status='pending', error=NULL, batch_id=NULL, selected=NULL, progress=0,
+                bulk_best=NULL, bulk_fallback=NULL, bulk_warning=NULL, updated_at=?, review_only=? OR EXISTS
+                (SELECT 1 FROM bulk_batches WHERE id=t.bulk_batch_id AND confirmed_count IS NULL), bulk_search=EXISTS
+                (SELECT 1 FROM bulk_batches WHERE id=t.bulk_batch_id AND confirmed_count IS NULL) WHERE '''+condition,
+                (time.time(), review_only, *args)).rowcount
+            self.resume_queue(db)
         return count
 
     def artists(self, playlist_id=None):
@@ -194,24 +343,182 @@ class Database:
 
     def active(self):
         with self.connect() as db:
-            return [self.decode(r) for r in db.execute("SELECT * FROM tracks WHERE status IN ('submitting','queued','downloading')")]
+            return [self.decode(r) for r in db.execute(f'SELECT * FROM tracks WHERE status IN {ACTIVE_TRANSFERS}')]
 
-    def library(self, playlist_id=None, status=None, query='', limit=100, offset=0):
-        conditions, args = ['1=1'], []
-        if playlist_id is not None:
-            conditions.append('id IN (SELECT track_id FROM playlist_tracks WHERE playlist_id=?)')
-            args.append(playlist_id)
-        if status:
-            conditions.append('status=?')
-            args.append(status)
-        if query:
-            conditions.append('(title LIKE ? OR artist LIKE ?)')
-            args.extend(['%'+query+'%'] * 2)
-        where = ' AND '.join(conditions)
+    def active_count(self):
         with self.connect() as db:
-            total = db.execute('SELECT COUNT(*) FROM tracks WHERE '+where, args).fetchone()[0]
-            rows = db.execute('SELECT * FROM tracks WHERE '+where+' ORDER BY id LIMIT ? OFFSET ?', (*args, limit, offset))
-            return {'items': [self.decode(r) for r in rows], 'total': total}
+            return db.execute(f'SELECT COUNT(*) FROM tracks WHERE status IN {ACTIVE_TRANSFERS}').fetchone()[0]
+
+    def approval_next(self):
+        with self.connect() as db:
+            return self.decode(db.execute("SELECT * FROM tracks WHERE status='approved' ORDER BY id LIMIT 1").fetchone())
+
+    def start_submission(self, track, candidate, batch_id, limit, *, automatic=False):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute(f'SELECT COUNT(*) FROM tracks WHERE status IN {ACTIVE_TRANSFERS}').fetchone()[0] >= limit:
+                raise ValueError('The transfer queue is full. Wait for a download to finish.')
+            row = db.execute('''UPDATE tracks SET status='submitting', selected=?, batch_id=?, error=NULL, updated_at=?,
+                bulk_best=CASE WHEN status='approved' THEN bulk_best END,
+                bulk_fallback=CASE WHEN status='approved' THEN bulk_fallback END
+                WHERE id=? AND status=? AND updated_at=? AND (?=0 OR review_only=0) RETURNING *''',
+                (json.dumps(candidate), batch_id, time.time(), track['id'], track['status'], track['updated_at'], automatic)).fetchone()
+            if row is None:
+                raise ValueError('This track changed before it could be submitted.')
+            return self.decode(row)
+
+    def filter_choices(self, kind, playlist_id=None, query=''):
+        column = {'artist': 'artists', 'genre': 'genres'}[kind]
+        where, args = track_conditions(TrackScope(playlist_id=playlist_id))
+        term = normalize(query)
+        with self.connect() as db:
+            rows = db.execute(f'''SELECT MIN(tag.value) AS name, COUNT(DISTINCT t.id) AS track_count
+                FROM tracks t, json_each(t.{column}) tag WHERE {where} AND (?='' OR instr(normalize_text(tag.value), ?) > 0)
+                GROUP BY normalize_text(tag.value) ORDER BY track_count DESC, name COLLATE NOCASE LIMIT 20''', (*args, term, term))
+            return [dict(row) for row in rows]
+
+    def library(self, playlist_id=None, status=None, query='', limit=100, offset=0, *, scope=None, track_ids=None, compact=False):
+        scope = scope or TrackScope(playlist_id=playlist_id, status=status, query=query)
+        where, args = track_conditions(scope)
+        fields = ('t.id, t.title, t.artist, t.album, t.duration_ms, t.release_year, t.genres, t.bpm, t.status, '
+                  't.progress, t.error, t.bulk_warning') if compact else 't.*'
+        with self.connect() as db:
+            db.execute('BEGIN')
+            total = db.execute('SELECT COUNT(*) FROM tracks t WHERE '+where, args).fetchone()[0]
+            rows = db.execute(f'SELECT {fields} FROM tracks t WHERE '+where+' ORDER BY t.id LIMIT ? OFFSET ?', (*args, limit, offset))
+            items = [self.decode(r) for r in rows]
+            coverage_scope, coverage_args = track_conditions(TrackScope(playlist_id=scope.playlist_id))
+            coverage = db.execute('''SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE json_array_length(genres)=0) AS genre,
+                COUNT(*) FILTER (WHERE release_year IS NULL) AS year, COUNT(*) FILTER (WHERE bpm IS NULL) AS bpm
+                FROM tracks t WHERE '''+coverage_scope, coverage_args).fetchone()
+            downloadable = self.bulk_count(scope, track_ids, connection=db)
+            return {'items': items, 'total': total, 'missing_metadata': dict(coverage), 'downloadable': downloadable}
+
+    @staticmethod
+    def bulk_eligibility(scope, track_ids):
+        where, args = track_conditions(scope)
+        statuses = "'ready','pending','searching','review','not_found','failed'"
+        if track_ids is not None:
+            statuses += ",'skipped'"
+        where += f''' AND t.status IN ({statuses}) AND NOT EXISTS
+            (SELECT 1 FROM bulk_batches b WHERE b.id=t.bulk_batch_id AND
+            (b.confirmed_count IS NULL OR (b.approve_remaining=1 AND t.bulk_search=1 AND t.status IN ('pending','searching'))))'''
+        if track_ids is not None:
+            where += ' AND t.id IN (SELECT value FROM json_each(?))'
+            args.append(json.dumps(track_ids))
+        return where, args
+
+    def bulk_count(self, scope, track_ids=None, *, connection=None):
+        where, args = self.bulk_eligibility(scope, track_ids)
+        if connection is not None:
+            return connection.execute('SELECT COUNT(*) FROM tracks t WHERE '+where, args).fetchone()[0]
+        with self.connect() as db:
+            return db.execute('SELECT COUNT(*) FROM tracks t WHERE '+where, args).fetchone()[0]
+
+    def prepare_bulk(self, scope, track_ids=None):
+        where, args = self.bulk_eligibility(scope, track_ids)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            playlist = db.execute('SELECT name FROM playlists WHERE id=?', (scope.playlist_id,)).fetchone()
+            name = playlist['name'] if playlist else 'Selected tracks' if track_ids is not None else 'Your library'
+            batch_id = db.execute('INSERT INTO bulk_batches(name,created_at) VALUES (?,?)', (name, time.time())).lastrowid
+            count = db.execute('''UPDATE tracks AS t SET bulk_batch_id=?, review_only=1, selected=NULL, batch_id=NULL,
+                progress=0, error=NULL, bulk_warning=NULL, updated_at=?, bulk_search=(status!='review'),
+                bulk_best=CASE WHEN status='review' AND json_extract(candidates,'$[0].strong')
+                    THEN json_extract(candidates,'$[0]') END,
+                bulk_fallback=CASE WHEN status='review' AND json_extract(candidates,'$[0].strong') THEN COALESCE(
+                    (SELECT value FROM json_each(t.candidates) WHERE json_extract(value,'$.strong')
+                       AND json_extract(value,'$.username') != json_extract(t.candidates,'$[0].username') ORDER BY key LIMIT 1),
+                    CASE WHEN json_extract(candidates,'$[1].strong') THEN json_extract(candidates,'$[1]') END) END,
+                status=CASE WHEN status IN ('review','searching') THEN status ELSE 'pending' END WHERE '''+where,
+                (batch_id, time.time(), *args)).rowcount
+            if not count:
+                raise ValueError('No eligible tracks match this view. Check the filters or open any existing bulk batch.')
+            if db.execute("SELECT 1 FROM tracks WHERE bulk_batch_id=? AND status='pending' LIMIT 1", (batch_id,)).fetchone():
+                self.resume_queue(db)
+        return {'id': batch_id, 'total': count}
+
+    @staticmethod
+    def get_bulk(db, batch_id):
+        batch = db.execute('SELECT * FROM bulk_batches WHERE id=?', (batch_id,)).fetchone()
+        if batch is None:
+            raise ValueError('This bulk batch is no longer available.')
+        return dict(batch)
+
+    @staticmethod
+    def bulk_stats(db, batch_id):
+        return dict(db.execute(f'''SELECT COUNT(*) AS total,
+            COUNT(*) FILTER (WHERE status IN ('pending','searching')) AS searching,
+            COUNT(*) FILTER (WHERE status='pending') AS queued_searches,
+            COUNT(*) FILTER (WHERE status='searching') AS active_searches,
+            COUNT(*) FILTER (WHERE status='review' AND bulk_best IS NOT NULL) AS ready,
+            COUNT(*) FILTER (WHERE status='review' AND bulk_best IS NULL) AS uncertain,
+            COUNT(*) FILTER (WHERE bulk_best IS NOT NULL AND bulk_fallback IS NULL) AS no_fallback,
+            COUNT(*) FILTER (WHERE bulk_fallback IS NOT NULL AND json(selected)=json(bulk_fallback)) AS fallback_used,
+            COUNT(*) FILTER (WHERE {BULK_ATTENTION}) AS attention_count,
+            COUNT(*) FILTER (WHERE status='not_found') AS missing,
+            COUNT(*) FILTER (WHERE status='failed') AS failed,
+            COUNT(*) FILTER (WHERE status IN ('approved','submitting','queued','downloading')) AS transferring,
+            COUNT(*) FILTER (WHERE status='downloaded') AS collected
+            FROM tracks WHERE bulk_batch_id=?''', (batch_id,)).fetchone())
+
+    @staticmethod
+    def bulk_revision(db, batch):
+        revision = hashlib.sha256()
+        revision.update(f"exact:{batch['id']}:{batch['created_at']}\n".encode())
+        rows = db.execute('''SELECT id, updated_at, bulk_best, bulk_fallback FROM tracks WHERE bulk_batch_id=? AND status='review'
+            AND bulk_best IS NOT NULL ORDER BY id''', (batch['id'],))
+        for row in rows:
+            revision.update(json.dumps(tuple(row)).encode())
+        return revision.hexdigest()
+
+    @staticmethod
+    def streaming_revision(batch):
+        return hashlib.sha256(f"stream:{batch['id']}:{batch['created_at']}".encode()).hexdigest()
+
+    def bulk_plan(self, batch_id, limit, offset, *, attention=False):
+        with self.connect() as db:
+            db.execute('BEGIN')
+            batch = self.get_bulk(db, batch_id)
+            stats = self.bulk_stats(db, batch_id)
+            draft = batch['confirmed_count'] is None
+            revision = self.bulk_revision(db, batch) if draft and not stats['searching'] and stats['ready'] else None
+            streaming_revision = self.streaming_revision(batch) if draft and stats['searching'] else None
+            where = 'bulk_batch_id=?'+(' AND '+BULK_ATTENTION if attention else '')
+            rows = db.execute('''SELECT id,title,artist,status,bulk_best,bulk_fallback,bulk_warning,selected,error
+                FROM tracks WHERE '''+where+' ORDER BY id LIMIT ? OFFSET ?', (batch_id, limit, offset))
+            return batch | stats | {'revision': revision, 'streaming_revision': streaming_revision,
+                'listed_total': stats['attention_count'] if attention else stats['total'], 'items': [self.decode(row) for row in rows]}
+
+    def confirm_bulk(self, batch_id, revision, *, approve_remaining=False):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            batch = self.get_bulk(db, batch_id)
+            if batch['confirmed_count'] is not None:
+                return batch['confirmed_count']
+            stats = self.bulk_stats(db, batch_id)
+            if approve_remaining:
+                valid = (stats['ready'] or stats['searching']) and revision == self.streaming_revision(batch)
+            else:
+                valid = not stats['searching'] and stats['ready'] and revision == self.bulk_revision(db, batch)
+            if not valid:
+                raise ValueError('The matches changed. Review the refreshed batch before confirming.')
+            count = db.execute('''UPDATE tracks SET status='approved', selected=bulk_best, updated_at=?,
+                bulk_warning=CASE WHEN bulk_fallback IS NULL THEN ? END
+                WHERE bulk_batch_id=? AND status='review' AND bulk_best IS NOT NULL''', (time.time(), NO_FALLBACK_WARNING, batch_id)).rowcount
+            db.execute('UPDATE bulk_batches SET confirmed_count=?, approve_remaining=? WHERE id=?', (count, approve_remaining, batch_id))
+            self.resume_queue(db)
+            return count
+
+    def cancel_bulk(self, batch_id):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self.get_bulk(db, batch_id)['confirmed_count'] is not None:
+                raise ValueError('This batch has already been confirmed. Pause the queue or manage transfers in slskd.')
+            db.execute('''UPDATE tracks SET bulk_batch_id=NULL, bulk_best=NULL, bulk_fallback=NULL, bulk_search=0,
+                status=CASE WHEN status='pending' THEN 'ready' ELSE status END, updated_at=?
+                WHERE bulk_batch_id=?''', (time.time(), batch_id))
+            db.execute('DELETE FROM bulk_batches WHERE id=?', (batch_id,))
 
     def summary(self):
         with self.connect() as db:
@@ -221,5 +528,9 @@ class Database:
                 FROM playlists p LEFT JOIN playlist_tracks pt ON p.id=pt.playlist_id
                 LEFT JOIN tracks t ON t.id=pt.track_id GROUP BY p.id ORDER BY p.imported_at DESC''')]
             memberships = db.execute('SELECT COUNT(*) FROM playlist_tracks').fetchone()[0]
+            batches = [dict(r) for r in db.execute('''SELECT b.* FROM bulk_batches b WHERE b.confirmed_count IS NULL
+                OR b.id IN (SELECT id FROM bulk_batches ORDER BY id DESC LIMIT 20) OR EXISTS (SELECT 1 FROM tracks t WHERE t.bulk_batch_id=b.id
+                AND (t.status IN ('approved','submitting','queued','downloading') OR
+                (t.bulk_search=1 AND t.status IN ('pending','searching')))) ORDER BY b.id DESC''')]
         return {'counts': counts, 'playlists': playlists, 'total': sum(counts.values()),
-                'duplicates_saved': max(0, memberships - sum(counts.values()))}
+                'duplicates_saved': max(0, memberships - sum(counts.values())), 'bulk_batches': batches}

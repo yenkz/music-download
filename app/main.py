@@ -3,11 +3,11 @@ import hashlib
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi import FastAPI, File, Form, Query, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, PositiveInt
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -16,6 +16,8 @@ from .config import Config
 from .db import Database
 from .importers import parse_csv
 from .library import scan_library
+from .liked_import import LikedSongsImport
+from .models import TrackScope
 from .service import QueueService
 from .slskd import Slskd
 from .spotify import Spotify, SpotifyError
@@ -31,10 +33,24 @@ class SettingsInput(BaseModel):
     auto_download: bool = False
 
 
-class QueueInput(BaseModel):
-    playlist_id: int | None = None
-    retry: bool = False
+class BulkInput(TrackScope):
     track_ids: list[PositiveInt] | None = Field(default=None, max_length=50000)
+
+
+class QueueInput(BulkInput):
+    retry: bool = False
+    review_only: bool = False
+
+
+class LibraryInput(TrackScope):
+    limit: int = 100
+    offset: int = 0
+    compact: bool = False
+
+
+class BulkConfirmation(BaseModel):
+    revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+    approve_remaining: bool = False
 
 
 class TrackSelectionInput(BaseModel):
@@ -51,7 +67,19 @@ class CandidateInput(BaseModel):
     index: int = Field(ge=0, le=29)
 
 
+class SpotifyConnection(BaseModel):
+    import_liked_songs: bool = False
+
+
 STATIC = Path(__file__).parent / 'static'
+
+
+def library_shell():
+    html = (STATIC / 'index.html').read_text(encoding='utf-8')
+    for asset in ('style.css', 'app.js'):
+        version = hashlib.sha256((STATIC / asset).read_bytes()).hexdigest()[:12]
+        html = html.replace(f'"/static/{asset}"', f'"/static/{asset}?v={version}"')
+    return html
 
 
 def create_app(config=None, start_worker=True):
@@ -62,13 +90,17 @@ def create_app(config=None, start_worker=True):
     client = httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False)
     slskd, spotify = Slskd(config, client), Spotify(config, client)
     service = QueueService(db, slskd)
+    liked_import = LikedSongsImport(spotify, db)
     scan_lock = asyncio.Lock()
+    liked_import_lock = asyncio.Lock()
+    index_html = library_shell()
 
     @asynccontextmanager
     async def lifespan(app):
         if start_worker:
             service.start()
         yield
+        await liked_import.stop()
         await service.stop()
         await client.aclose()
 
@@ -102,7 +134,7 @@ def create_app(config=None, start_worker=True):
 
     @app.get('/')
     async def index():
-        return FileResponse(STATIC / 'index.html')
+        return HTMLResponse(index_html, headers={'Cache-Control': 'no-cache'})
 
     @app.get('/api/health')
     async def health():
@@ -111,24 +143,37 @@ def create_app(config=None, start_worker=True):
     @app.get('/api/status')
     async def status():
         return db.summary() | {'settings': db.settings(), 'spotify': {'configured': bool(config.spotify_client_id),
-            'connected': bool(spotify.tokens), 'redirect_uri': config.spotify_redirect_uri},
+            'connected': bool(spotify.tokens), 'liked_songs_access': spotify.can_read_liked_songs,
+            'liked_songs_import': liked_import.status(), 'redirect_uri': config.spotify_redirect_uri},
             'slskd_configured': bool(config.slskd_api_key), 'queue_error': service.last_error,
             'music_dirs': [str(p) for p in config.music_dirs]}
 
     @app.get('/api/slskd/status')
     async def slskd_status():
         try:
-            return {'reachable': True, 'session': await slskd.status()}
+            return {'reachable': True, 'session': await app.state.slskd.status()}
         except Exception:
             return {'reachable': False, 'message': 'Start Docker Desktop and docker compose up -d. Check Soulseek credentials in .env and the slskd logs.'}
 
     @app.get('/api/tracks')
-    async def tracks(playlist_id: int | None = None, status: str | None = None, query: str = '', limit: int = 100, offset: int = 0):
-        return db.library(playlist_id, status, query, min(200, max(1, limit)), max(0, offset))
+    async def tracks(scope: Annotated[LibraryInput, Query()]):
+        return await asyncio.to_thread(db.library, scope=scope, limit=min(200, max(1, scope.limit)),
+                                       offset=max(0, scope.offset), compact=scope.compact)
 
     @app.get('/api/artists')
     async def artists(playlist_id: int | None = None):
         return db.artists(playlist_id)
+
+    @app.get('/api/filter-choices/{kind}')
+    async def filter_choices(kind: Literal['artist', 'genre'], playlist_id: PositiveInt | None = None, query: str = ''):
+        return await asyncio.to_thread(db.filter_choices, kind, playlist_id, query[:200])
+
+    @app.get('/api/tracks/{track_id}')
+    async def track_details(track_id: PositiveInt):
+        track = db.get_track(track_id)
+        if track is None:
+            raise ValueError('This track is no longer available.')
+        return track
 
     @app.post('/api/tracks/selection')
     async def selected_tracks(body: TrackSelectionInput):
@@ -160,9 +205,35 @@ def create_app(config=None, start_worker=True):
         identity, name, parsed, skipped = await spotify.playlist(body.url)
         return await asyncio.to_thread(db.import_playlist, name, 'spotify:'+identity, 'spotify', parsed, skipped)
 
+    @app.post('/api/playlists/{playlist_id}/metadata')
+    async def import_playlist_metadata(playlist_id: PositiveInt, file: UploadFile = File(...)):
+        try:
+            data = await file.read(20 * 1024 * 1024 + 1)
+            if len(data) > 20 * 1024 * 1024:
+                raise ValueError('CSV exceeds 20 MB.')
+            parsed, _ = await asyncio.to_thread(parse_csv, data)
+            updated = await asyncio.to_thread(db.enrich_spotify_tracks, parsed, playlist_id)
+            return {'updated': updated}
+        finally:
+            await file.close()
+
+    @app.post('/api/import/spotify/liked-songs')
+    async def import_liked_songs():
+        if liked_import_lock.locked() or liked_import.running:
+            raise ValueError('Liked Songs is already importing.')
+        async with liked_import_lock:
+            parsed, skipped = await spotify.liked_songs()
+            return await asyncio.to_thread(db.import_playlist, 'Liked Songs', 'spotify:liked-songs', 'spotify', parsed, skipped)
+
+    @app.post('/api/import/spotify/liked-songs/start', status_code=202)
+    async def start_liked_songs_import():
+        if liked_import_lock.locked():
+            raise ValueError('Liked Songs is already importing.')
+        return liked_import.start()
+
     @app.post('/api/spotify/connect')
-    async def connect_spotify():
-        state, url = spotify.start_auth()
+    async def connect_spotify(body: SpotifyConnection | None = None):
+        state, url = spotify.start_auth(import_liked_songs=bool(body and body.import_liked_songs))
         response = JSONResponse({'url': url})
         response.set_cookie('spotify_state', state, httponly=True, samesite='lax', max_age=600, path='/api/spotify/callback')
         return response
@@ -173,8 +244,12 @@ def create_app(config=None, start_worker=True):
             response = RedirectResponse('/?spotify=denied')
         else:
             try:
-                await spotify.callback(code, state, request.cookies.get('spotify_state'))
-                response = RedirectResponse('/?spotify=connected')
+                import_liked = await spotify.callback(code, state, request.cookies.get('spotify_state'))
+                if import_liked and spotify.can_read_liked_songs and not liked_import_lock.locked():
+                    liked_import.start()
+                    response = RedirectResponse('/?spotify=liked')
+                else:
+                    response = RedirectResponse('/?spotify=connected')
             except SpotifyError:
                 response = RedirectResponse('/?spotify=failed')
         response.delete_cookie('spotify_state', path='/api/spotify/callback')
@@ -196,7 +271,30 @@ def create_app(config=None, start_worker=True):
 
     @app.post('/api/queue')
     async def queue(body: QueueInput):
-        return {'queued': db.queue(body.playlist_id, body.retry, body.track_ids)}
+        count = await asyncio.to_thread(db.queue, retry=body.retry, track_ids=body.track_ids, scope=body, review_only=body.review_only)
+        return {'queued': count}
+
+    @app.post('/api/bulk')
+    async def prepare_bulk(body: BulkInput):
+        return await asyncio.to_thread(db.prepare_bulk, body, body.track_ids)
+
+    @app.post('/api/bulk/count')
+    async def count_bulk(body: BulkInput):
+        return {'downloadable': await asyncio.to_thread(db.bulk_count, body, body.track_ids)}
+
+    @app.get('/api/bulk/{batch_id}')
+    async def bulk_plan(batch_id: PositiveInt, limit: int = 25, offset: int = 0, attention: bool = False):
+        return await asyncio.to_thread(db.bulk_plan, batch_id, min(100, max(1, limit)), max(0, offset), attention=attention)
+
+    @app.post('/api/bulk/{batch_id}/confirm')
+    async def confirm_bulk(batch_id: PositiveInt, body: BulkConfirmation):
+        queued = await asyncio.to_thread(db.confirm_bulk, batch_id, body.revision, approve_remaining=body.approve_remaining)
+        return {'queued': queued}
+
+    @app.post('/api/bulk/{batch_id}/cancel')
+    async def cancel_bulk(batch_id: PositiveInt):
+        await asyncio.to_thread(db.cancel_bulk, batch_id)
+        return {'ok': True}
 
     @app.post('/api/queue/pause')
     async def pause():
@@ -214,9 +312,9 @@ def create_app(config=None, start_worker=True):
 
     @app.post('/api/tracks/{track_id}/retry')
     async def retry(track_id: int):
-        if not db.claim(track_id, ['not_found', 'failed', 'review', 'skipped'], 'pending'):
-            raise ValueError('Only tracks awaiting review, missing, failed, or skipped can be searched again.')
-        db.update(track_id, error=None, batch_id=None, selected=None, progress=0)
+        if not db.claim(track_id, ['ready', 'not_found', 'failed', 'review', 'skipped'], 'pending'):
+            raise ValueError('This track is already searching, queued, or collected.')
+        db.update(track_id, error=None, batch_id=None, selected=None, progress=0, bulk_best=None, bulk_fallback=None, bulk_warning=None)
         db.set_settings({'queue_running': True})
         return {'ok': True}
 

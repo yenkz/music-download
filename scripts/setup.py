@@ -16,6 +16,18 @@ def main():
     os.umask(0o077)
     for directory in ('data/app', 'data/slskd', 'downloads', 'incomplete', 'shared'):
         (ROOT / directory).mkdir(parents=True, exist_ok=True)
+    slskd_config = ROOT / 'data/slskd/slskd.yml'
+    try:
+        with slskd_config.open('x') as config:
+            config.write(
+                "transfers:\n"
+                "  download:\n"
+                "    destination:\n"
+                "      subdirectory: '{}'\n"
+                "      exists: rename\n"
+            )
+    except FileExistsError:
+        pass
     path = ROOT / '.env'
     if path.exists():
         path.chmod(0o600)

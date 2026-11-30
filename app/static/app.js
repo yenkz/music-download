@@ -1,231 +1,1142 @@
 'use strict';
-const $ = (selector) => document.querySelector(selector);
-let overview, playlist = null, filter = '', page = 0, trackItems = [], busy = false;
-let toastTimer, searchTimer;
+
+const $ = selector => document.querySelector(selector);
+const number = value => Number(value || 0).toLocaleString();
+const count = (value, noun) => `${number(value)} ${noun}${value === 1 ? '' : 's'}`;
 const pageSize = 50;
-const selectedTracks = new Map(), selectedArtists = new Set(), chosenFiles = new Map();
-let artistItems = [], artistPlaylist = null, reviewTracks = [], batchDownloading = false;
-const labels = {ready:'Ready',pending:'In search queue',searching:'Searching',review:'Review matches',not_found:'Not found',submitting:'Confirming',queued:'Queued in slskd',downloading:'Downloading',downloaded:'Collected',failed:'Failed',skipped:'Skipped'};
-function node(tag, className, text) { const n = document.createElement(tag); if(className) n.className=className; if(text!==undefined) n.textContent=text; return n; }
-function toast(message,error=false) { clearTimeout(toastTimer); const n=$('#toast'); n.textContent=message;n.className=error?'error':'';n.hidden=false;toastTimer=setTimeout(()=>n.hidden=true,error?20000:10000); }
-async function api(path, method='GET', body) {
-  const options={method,headers:{'X-Local-Request':'1'}};
-  if(body instanceof FormData) options.body=body;
-  else if(body!==undefined) {options.headers['Content-Type']='application/json'; options.body=JSON.stringify(body);}
-  const response=await fetch('/api/'+path,options);
-  const result=await response.json();
-  if(!response.ok) throw new Error(typeof result.detail==='string'?result.detail:'Check the values and try again.');
+const bulkPageSize = 20;
+const defaults = {artist: '', genre: '', exclude_genre: '', keep_unknown_genre: true, keep_unknown_bpm: true};
+const labels = {ready: 'Ready', pending: 'Waiting to search', searching: 'Searching', review: 'Review matches',
+  not_found: 'Not found', approved: 'Approved', submitting: 'Confirming transfer', queued: 'Queued',
+  downloading: 'Downloading', downloaded: 'Collected', failed: 'Failed', skipped: 'Skipped'};
+
+let overview, library, playlist = null, statusFilter = '', page = 0, renderedPage = 0, criteria = {...defaults};
+let listRequest = 0, selectionRequest = 0, choiceRequest = 0, selectedDownloadable = 0;
+let draftArtists = [], queryTimer, artistTimer, toastTimer;
+let artistChoices = [];
+let refreshInProgress = false, loadingTracks = false, likedRequested = false, slskdConnected;
+let bulkId, bulkPage = 0, bulkPlan, bulkRequest = 0;
+const selected = new Set();
+const working = new Set();
+const rowVersions = new WeakMap();
+
+function node(tag, className = '', text) {
+  const element = document.createElement(tag);
+  element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+
+function renderList(container, items, create, version = JSON.stringify) {
+  const keys = new Set(items.map(item => String(item.id)));
+  const existing = new Map();
+  for (const child of [...container.children]) {
+    if (keys.has(child.dataset.itemId)) existing.set(child.dataset.itemId, child);
+    else child.remove();
+  }
+  return items.map((item, index) => {
+    const id = String(item.id);
+    const key = version(item);
+    const old = existing.get(id);
+    let child = old;
+    if (!old || rowVersions.get(old) !== key) {
+      child = create(item, old);
+      child.dataset.itemId = id;
+      rowVersions.set(child, key);
+      old?.replaceWith(child);
+    }
+    const current = container.children[index];
+    if (child !== current) container.insertBefore(child, current || null);
+    return child;
+  });
+}
+
+function setText(selector, text) {
+  const element = $(selector);
+  if (element.textContent !== text) element.textContent = text;
+}
+
+function toast(message, error = false) {
+  clearTimeout(toastTimer);
+  const note = $('#toast');
+  note.textContent = message;
+  note.className = error ? 'error' : '';
+  note.hidden = false;
+  toastTimer = setTimeout(() => { note.hidden = true; }, error ? 15000 : 7000);
+}
+
+async function api(path, method = 'GET', body) {
+  const options = {method, headers: {'X-Local-Request': '1'}};
+  if (body instanceof FormData) options.body = body;
+  else if (body !== undefined) {
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch('/api/' + path, options);
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const message = typeof result.detail === 'string' ? result.detail : 'The request could not be completed. Try again.';
+    throw new Error(message);
+  }
   return result;
 }
-async function action(button, work) { if(button.disabled)return;button.disabled=true; try{await work();await refresh();}catch(e){toast(e.message,true);}finally{button.disabled=false;} }
-function formatTime(ms) { if(!ms)return '—';const sec=Math.round(ms/1000);return `${Math.floor(sec/60)}:${String(sec%60).padStart(2,'0')}`; }
-async function refresh() {
-  if(busy)return;busy=true;
+
+async function action(button, work, onError = message => toast(message, true)) {
+  if (button.disabled || working.has(button)) return;
+  working.add(button);
+  button.disabled = true;
   try {
-    overview=await api('status');
-    const c=overview.counts;
-    $('#stat-total').textContent=overview.total.toLocaleString();$('#library-count').textContent=overview.total;
-    $('#stat-downloaded').textContent=(c.downloaded||0).toLocaleString();
-    $('#stat-queued').textContent=['pending','searching','submitting','queued','downloading'].reduce((sum,s)=>sum+(c[s]||0),0).toLocaleString();
-    $('#stat-duplicates').textContent=overview.duplicates_saved.toLocaleString();$('#review-count').textContent=c.review||0;
-    $('#playlist-count').textContent=overview.playlists.length;
-    $('#spotify-state').textContent=overview.spotify.connected?'Spotify connected':'Login required';
-    $('#spotify-connect').textContent=overview.spotify.connected?'Reconnect':'Connect';
-    $('#spotify-browse').disabled=!overview.spotify.connected;
-    $('#pause-queue').textContent=overview.settings.queue_running?'Pause queue':'Resume queue';
-    $('#queue-note').textContent=overview.queue_error?`Queue connection: ${overview.queue_error}`:
-      `${overview.settings.auto_download?'Strong matches download automatically. Other results stay in review.':'Automatic downloading is off. Open Review matches to choose a file, or enable Download strong matches automatically in Preferences.'} ${overview.settings.queue_running?'':'Queue paused. Existing slskd transfers continue.'}`;
-    $('#playlists').replaceChildren();
-    if(!overview.playlists.length)$('#playlists').append(node('p','sidebar-empty','Your imported playlists will live here.'));
-    for(const p of overview.playlists){
-      const b=node('button',`playlist-item${playlist===p.id?' active':''}`);b.append(node('span','playlist-initial','♫'));
-      const wrap=node('span');wrap.append(node('span','playlist-name',p.name),node('small','',`${p.track_count} tracks · ${p.downloaded||0} collected`));b.append(wrap);
-      b.addEventListener('click',()=>{playlist=p.id;page=0;refresh();});$('#playlists').append(b);
+    await work();
+  } catch (error) {
+    onError(error.message);
+  } finally {
+    working.delete(button);
+    button.disabled = false;
+    updateViewControls();
+    updateBulkControls();
+    if (overview) renderSpotify(overview.spotify);
+  }
+}
+
+function scope() {
+  const fields = {...criteria, query: $('#search').value.trim()};
+  if (playlist !== null) fields.playlist_id = playlist;
+  if (statusFilter) fields.status = statusFilter;
+  return fields;
+}
+
+function viewName() {
+  return overview?.playlists.find(item => item.id === playlist)?.name || 'Your library';
+}
+
+function formatTime(ms) {
+  if (!ms) return '—';
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function resetView() {
+  clearTimeout(queryTimer);
+  listRequest++;
+  selectionRequest++;
+  page = 0;
+  loadingTracks = false;
+  library = null;
+  selected.clear();
+  selectedDownloadable = 0;
+  updateViewControls();
+  $('#select-page').disabled = true;
+}
+
+function selectPlaylist(id, {scroll = false} = {}) {
+  hideFilters(false);
+  playlist = id;
+  statusFilter = '';
+  criteria = {...defaults};
+  $('#search').value = '';
+  resetView();
+  renderViewHeading();
+  renderFilters();
+  renderNavigation();
+  renderQueueNote();
+  if (scroll) window.scrollTo({top: 0});
+}
+
+function renderNavigation() {
+  if (!overview) return;
+  const nav = $('#playlists');
+  if (overview.playlists.length) {
+    const buttons = renderList(nav, overview.playlists, item => {
+      const button = node('button', 'playlist-item');
+      const title = node('span');
+      title.append(node('span', 'playlist-name', item.name), node('small'));
+      button.append(node('span', 'playlist-initial', item.source_key === 'spotify:liked-songs' ? '♥' : '♫'), title);
+      button.onclick = () => { selectPlaylist(item.id, {scroll: true}); loadTracks(); };
+      return button;
+    }, item => item.name);
+    buttons.forEach((button, index) => {
+      const item = overview.playlists[index];
+      const detail = button.querySelector('small');
+      const label = `${count(item.track_count, 'track')} · ${number(item.downloaded)} collected`;
+      if (detail.textContent !== label) detail.textContent = label;
+      const active = item.id === playlist;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-current', active ? 'page' : 'false');
+    });
+  } else if (!nav.querySelector('.sidebar-empty')) {
+    nav.replaceChildren(node('p', 'sidebar-empty', 'Imported playlists will appear here.'));
+  }
+  $('#all-tracks').classList.toggle('active', playlist === null);
+  $('#all-tracks').setAttribute('aria-current', playlist === null ? 'page' : 'false');
+}
+
+function renderViewHeading() {
+  document.body.classList.toggle('playlist-focus', playlist !== null);
+  setText('#view-title', viewName());
+  for (const tab of document.querySelectorAll('.filter')) {
+    const active = tab.dataset.status === statusFilter;
+    tab.classList.toggle('active', active);
+    tab.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function renderSpotify(spotify, current = spotify.liked_songs_import) {
+  const state = current || {phase: 'idle'};
+  const importing = ['reading', 'saving', 'enriching'].includes(state.phase);
+  const button = $('#spotify-liked');
+  const liked = overview?.playlists.find(item => item.source_key === 'spotify:liked-songs');
+  button.disabled = importing || working.has(button);
+  setText('#spotify-liked', importing ? 'Importing…' : liked ? 'Refresh Liked Songs' : 'Import Liked Songs');
+  setText('#spotify-state', spotify.connected ? 'Spotify connected' : 'Connect Spotify to import your music.');
+  setText('#spotify-connect', spotify.connected ? 'Reconnect' : 'Connect');
+  $('#spotify-browse').disabled = !spotify.connected || working.has($('#spotify-browse'));
+
+  let message = 'Import your saved tracks.';
+  if (state.phase === 'reading') message = state.total ? `Reading ${number(state.processed)} of ${number(state.total)} tracks…` : 'Reading saved tracks…';
+  if (state.phase === 'saving') message = `Saving ${count(state.processed, 'track')}…`;
+  if (state.phase === 'enriching') message = `${number(state.result.new + state.result.duplicates)} tracks imported. Checking available genre and BPM…`;
+  if (state.phase === 'complete') message = `${number(state.result.new + state.result.duplicates)} tracks imported.${state.warning ? ' ' + state.warning : ''}`;
+  if (state.phase === 'error') message = state.error;
+  setText('#liked-progress', message);
+  $('#liked-progress').classList.toggle('warning-text', state.phase === 'error');
+  if (likedRequested && state.result) {
+    likedRequested = false;
+    selectPlaylist(state.result.playlist_id, {scroll: true});
+  }
+  if (state.phase === 'error') likedRequested = false;
+}
+
+function renderOverview() {
+  const c = overview.counts;
+  setText('#stat-total', number(overview.total));
+  setText('#library-count', number(overview.total));
+  setText('#stat-downloaded', number(c.downloaded));
+  setText('#stat-queued', number(['pending', 'searching', 'approved', 'submitting', 'queued', 'downloading'].reduce((sum, key) => sum + (c[key] || 0), 0)));
+  setText('#stat-duplicates', number(overview.duplicates_saved));
+  setText('#playlist-count', number(overview.playlists.length));
+  setText('#review-count', number(c.review));
+  renderSpotify(overview.spotify);
+  renderNavigation();
+  renderViewHeading();
+  renderQueueNote();
+  renderBulkSwitch();
+  $('#view-bulk').hidden = !overview.bulk_batches.length;
+}
+
+function renderQueueNote() {
+  const note = $('#queue-note');
+  const c = overview?.counts || {};
+  const hasWork = c.pending || c.searching || c.approved;
+  const importState = overview?.spotify.liked_songs_import;
+  let message = overview?.queue_error ? `Queue status · ${overview.queue_error}` : '';
+  if (hasWork && !overview.settings.queue_running) message = 'Queue paused.';
+  if (slskdConnected === false) message = 'Soulseek is offline. Reconnect slskd to resume searching and transfers.';
+  if (importState?.phase === 'enriching' && importState.result?.playlist_id === playlist) {
+    message = [message, 'Checking available genre and BPM metadata…'].filter(Boolean).join(' ');
+  } else if (importState?.warning && importState.result?.playlist_id === playlist) {
+    message = [message, importState.warning].filter(Boolean).join(' ');
+  }
+  setText('#queue-note', message);
+  note.hidden = !message;
+  setText('#pause-queue', overview?.settings.queue_running ? 'Pause queue' : 'Resume queue');
+  $('#pause-queue').hidden = !hasWork;
+}
+
+async function refresh() {
+  if (refreshInProgress) return;
+  refreshInProgress = true;
+  try {
+    overview = await api('status');
+    renderOverview();
+    await loadTracks({poll: true});
+    await refreshBulk();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    refreshInProgress = false;
+  }
+}
+
+async function loadTracks({poll = false} = {}) {
+  if (poll && loadingTracks) return;
+  const request = ++listRequest;
+  loadingTracks = true;
+  const section = $('.table-wrap');
+  if (!library) section.setAttribute('aria-busy', 'true');
+  updateViewControls();
+  try {
+    const params = new URLSearchParams({...scope(), limit: pageSize, offset: page * pageSize, compact: true});
+    const next = await api('tracks?' + params);
+    if (request !== listRequest) return;
+    if (page && !next.items.length) {
+      page = Math.max(0, Math.ceil(next.total / pageSize) - 1);
+      return loadTracks();
     }
-    $('#all-tracks').classList.toggle('active',playlist===null);
-    const current=overview.playlists.find(p=>p.id===playlist);
-    $('#view-title').textContent=current?current.name:'Your library';
-    $('#view-description').textContent=current?`${current.track_count} tracks · shared tracks use the same download`:'One track library, shared by every playlist.';
-    const params=new URLSearchParams({limit:pageSize,offset:page*pageSize,query:$('#search').value});
-    if(playlist!==null)params.set('playlist_id',playlist);if(filter)params.set('status',filter);
-    const library=await api('tracks?'+params);
-    trackItems=library.items;
-    for(const t of trackItems)if(selectedTracks.has(t.id))selectedTracks.set(t.id,t);
-    renderTracks();
-    $('#table-count').textContent=library.total?`${page*pageSize+1}–${page*pageSize+library.items.length} of ${library.total.toLocaleString()} tracks`:'0 tracks';
-    $('#previous').disabled=page===0;$('#next').disabled=(page+1)*pageSize>=library.total;
-    $('#empty-state').hidden=library.items.length>0;
-    if(library.total===0&&overview.total>0){$('#empty-state h3').textContent='No tracks in this view.';$('#empty-state p').textContent='Try another filter or search.';}
-    else{$('#empty-state h3').textContent='A collection starts with a playlist.';$('#empty-state p').textContent='Connect Spotify or drop an Exportify CSV above. Tracks shared across playlists will be kept together.';}
-  }catch(e){toast(e.message,true);}finally{busy=false;}
-}
-function renderTracks(){
-  $('#tracks').replaceChildren();
-  for(const [i,t] of trackItems.entries()){
-    const row=node('tr');row.dataset.trackId=t.id;
-    const selection=node('td','selection-col'),checkbox=node('input');checkbox.type='checkbox';checkbox.checked=selectedTracks.has(t.id);checkbox.setAttribute('aria-label',`Select ${t.title} by ${t.artist}`);
-    checkbox.onchange=()=>{if(checkbox.checked)selectedTracks.set(t.id,t);else selectedTracks.delete(t.id);updateSelection();};selection.append(checkbox);
-    row.append(selection,node('td','track-number',page*pageSize+i+1));
-    const cell=node('td');const flex=node('div','track-cell');flex.append(node('span','track-art','♫'));
-    const details=node('div');const name=node('span','track-name',t.title);name.title=t.title;details.append(name,node('p','artist-name',t.artist));flex.append(details);cell.append(flex);row.append(cell);
-    const album=node('td','album-cell',t.album||'—');album.title=t.album;row.append(album,node('td','',formatTime(t.duration_ms)));
-    const status=node('td');const badge=node('span','status '+t.status,labels[t.status]||t.status);badge.title=t.error||t.local_path||'';status.append(badge);
-    if(t.status==='downloading'){const progress=node('progress');progress.max=100;progress.value=t.progress;progress.setAttribute('aria-label',`${Math.round(t.progress)}% downloaded`);status.append(progress);}
-    row.append(status);const actions=node('td');
-    if(t.status==='review'){const b=node('button','row-button','Review →');b.onclick=()=>showMatches(t);actions.append(b);}
-    else if(['ready','not_found','failed','skipped'].includes(t.status)){const b=node('button','row-button',t.status==='ready'?'Find →':'Retry');b.onclick=()=>action(b,async()=>{await api(`tracks/${t.id}/retry`,'POST');toast('Track added to the search queue.');});actions.append(b);}
-    else if(t.error){const b=node('button','text-button','Details');b.onclick=()=>toast(t.error,true);actions.append(b);}
-    row.append(actions);$('#tracks').append(row);
-  }
-  updateSelection();
-}
-function updateSelection(){
-  const count=selectedTracks.size;
-  $('#selection-count').textContent=`${count.toLocaleString()} ${count===1?'track':'tracks'} selected`;
-  for(const id of ['clear-selection','find-selected','review-selected'])$('#'+id).disabled=count===0||(id==='review-selected'&&batchDownloading);
-  const checked=trackItems.filter(t=>selectedTracks.has(t.id)).length;
-  $('#select-page').checked=trackItems.length>0&&checked===trackItems.length;
-  $('#select-page').indeterminate=checked>0&&checked<trackItems.length;
-  $('#select-page').disabled=trackItems.length===0;
-  for(const row of $('#tracks').children){const selected=selectedTracks.has(Number(row.dataset.trackId));row.classList.toggle('selected',selected);row.querySelector('input[type="checkbox"]').checked=selected;}
-}
-async function reloadSelection(){
-  const ids=[...selectedTracks.keys()];
-  if(!ids.length)return [];
-  const result=await api('tracks/selection','POST',{track_ids:ids});
-  for(const id of ids)selectedTracks.delete(id);
-  for(const t of result.items)selectedTracks.set(t.id,t);
-  updateSelection();return result.items;
-}
-function renderArtists(){
-  const query=$('#artist-search').value.trim().toLocaleLowerCase();$('#artist-list').replaceChildren();
-  const artists=artistItems.filter(a=>a.name.toLocaleLowerCase().includes(query));
-  if(!artists.length)$('#artist-list').append(node('p','sidebar-empty','No artists found.'));
-  for(const artist of artists){
-    const row=node('label','artist-option'),input=node('input');input.type='checkbox';input.checked=selectedArtists.has(artist.name);
-    const details=node('span');details.append(node('b','',artist.name),node('small','',`${artist.track_count} ${artist.track_count===1?'track':'tracks'}`));row.append(input,details);
-    input.onchange=()=>{if(input.checked)selectedArtists.add(artist.name);else selectedArtists.delete(artist.name);updateArtistSelection();};$('#artist-list').append(row);
-  }
-}
-function updateArtistSelection(){
-  const count=selectedArtists.size;$('#artist-selection-count').textContent=`${count} ${count===1?'artist':'artists'} selected`;$('#add-artists').disabled=count===0;
-}
-function matchDetails(c){
-  const details=node('div');const parts=c.filename.replaceAll('\\','/').split('/');
-  details.append(node('p','match-file',parts.pop()));
-  const meta=node('p','match-meta');meta.append(node('span','status '+(c.strong?'downloaded':'review'),c.strong?'Strong match':'Check match'),document.createTextNode(` ${c.format.toUpperCase()}${c.bitrate?' · '+c.bitrate+' kbps':''} · ${formatTime(c.length*1000)} · ${(c.size/1048576).toFixed(1)} MB · ${c.username} · ${c.free_slot?'free slot':c.queue_length+' queued'}`));
-  details.append(meta,node('p','match-directory',parts.join(' / ')));return details;
-}
-function showMatches(track){
-  $('#match-title').textContent=track.title;$('#match-artist').textContent=track.artist;$('#matches').replaceChildren();
-  for(const [i,c] of track.candidates.entries()){
-    const item=node('div','match-item');item.append(matchDetails(c));
-    const b=node('button','button primary','Download');b.onclick=()=>action(b,async()=>{const result=await api(`tracks/${track.id}/download`,'POST',{index:i});$('#matches-dialog').close();toast(result.status==='submitting'?'Submission is being reconciled. Check the track status.':result.status==='failed'?result.error:'Download sent to slskd.',result.status==='failed');});item.append(b);$('#matches').append(item);
-  }
-  const skip=node('button','text-button','Skip this track');skip.onclick=()=>action(skip,async()=>{await api(`tracks/${track.id}/skip`,'POST');$('#matches-dialog').close();});$('#matches').append(skip);$('#matches-dialog').showModal();
-}
-function renderBatchReview(){
-  $('#batch-matches').replaceChildren();
-  for(const track of reviewTracks){
-    const group=node('fieldset','review-track'),legend=node('legend');legend.append(node('b','',track.title),node('span','',track.artist));group.append(legend);
-    if(track.reviewError){const error=node('p','review-error',track.reviewError);error.setAttribute('role','alert');group.append(error);}
-    for(const [index,candidate] of track.candidates.entries()){
-      const option=node('label','match-item match-option'),radio=node('input');radio.type='radio';radio.name=`match-${track.id}`;radio.value=index;radio.checked=chosenFiles.get(track.id)===index;
-      radio.onchange=()=>{chosenFiles.set(track.id,index);updateChosenFiles();};option.append(radio,matchDetails(candidate));group.append(option);
+    library = next;
+    renderedPage = page;
+    renderTracks(next.items);
+    renderFilters();
+    const current = overview?.playlists.find(item => item.id === playlist);
+    const all = current ? current.track_count : overview?.total ?? next.total;
+    const resultCount = next.total === all ? count(all, 'track') : `${number(next.total)} of ${count(all, 'track')}`;
+    setText('#view-description', next.total && next.downloadable !== next.total ? `${resultCount} · ${number(next.downloadable)} eligible for download` : resultCount);
+    setText('#table-count', next.total ? `${number(page * pageSize + 1)}–${number(page * pageSize + next.items.length)} of ${count(next.total, 'track')}` : '0 tracks');
+    $('#empty-state').hidden = Boolean(next.total);
+    setText('#empty-state h3', all ? 'No tracks match this view.' : 'A collection starts with a playlist.');
+    setText('#empty-state p', all ? 'Adjust the filters or switch track status.' : 'Import your Liked Songs, a playlist, or a CSV.');
+    await refreshSelectionCount();
+  } catch (error) {
+    if (request === listRequest) {
+      if (library) page = renderedPage;
+      toast(error.message, true);
     }
-    const later=node('label','review-later'),radio=node('input');radio.type='radio';radio.name=`match-${track.id}`;radio.checked=!chosenFiles.has(track.id);radio.onchange=()=>{chosenFiles.delete(track.id);updateChosenFiles();};later.append(radio,document.createTextNode('Choose later'));group.append(later);$('#batch-matches').append(group);
-  }
-  updateChosenFiles();
-}
-function updateChosenFiles(){
-  const count=chosenFiles.size;$('#batch-chosen-count').textContent=`${count} ${count===1?'file':'files'} chosen`;
-  $('#download-selected').disabled=count===0||batchDownloading;
-  $('#download-selected').textContent=count?`Download ${count} chosen ${count===1?'file':'files'}`:'Download chosen files';
-}
-async function downloadChosenFiles(){
-  if(batchDownloading||!chosenFiles.size)return;
-  batchDownloading=true;updateSelection();updateChosenFiles();
-  $('#batch-review-dialog').querySelectorAll('input').forEach(input=>input.disabled=true);
-  const choices=[...chosenFiles],completed=new Set();let submitted=0,unconfirmed=0;const errors=[];
-  try{
-    for(const [position,[id,index]] of choices.entries()){
-      const track=reviewTracks.find(t=>t.id===id);$('#download-selected').textContent=`Sending ${position+1} of ${choices.length}…`;
-      try{
-        const result=await api(`tracks/${id}/download`,'POST',{index});selectedTracks.set(id,result);completed.add(id);chosenFiles.delete(id);
-        if(result.status==='failed')errors.push(`${track.title}: ${result.error||'Download failed.'}`);
-        else{selectedTracks.delete(id);submitted++;if(result.status==='submitting')unconfirmed++;}
-      }catch(error){track.reviewError=error.message;errors.push(`${track.title}: ${error.message}`);}
+  } finally {
+    if (request === listRequest) {
+      loadingTracks = false;
+      section.setAttribute('aria-busy', 'false');
+      updateViewControls();
     }
-    reviewTracks=reviewTracks.filter(t=>!completed.has(t.id));
-    if(!reviewTracks.length)$('#batch-review-dialog').close();
-    toast(`${submitted} ${submitted===1?'download':'downloads'} sent to slskd.${unconfirmed?` ${unconfirmed} awaiting confirmation.`:''}${errors.length?' '+errors.join(' · '):''}`,errors.length>0);
-  }finally{
-    batchDownloading=false;renderBatchReview();updateSelection();await refresh();
   }
 }
-async function importFiles(files){
-  if(!files.length)return;
-  const data=new FormData();for(const file of files)data.append('files',file);
-  $('#drop-zone b').textContent='Importing…';
-  try{
-    const r=await api('import/csv','POST',data);const lines=r.results.map(p=>p.error?`${p.name}: ${p.error}`:`${p.name}: ${p.new} new, ${p.duplicates} already in library${p.skipped?', '+p.skipped+' skipped':''}`);
-    toast(lines.join(' · '),r.results.some(p=>p.error));await refresh();
-  }catch(e){toast(e.message,true);}finally{$('#drop-zone b').textContent='Choose CSV files';$('#csv-files').value='';}
+
+function renderTracks(tracks) {
+  const active = document.activeElement;
+  const focused = active?.closest('#tracks tr');
+  const rows = renderList($('#tracks'), tracks, trackRow, ({updated_at, progress, ...track}) => JSON.stringify(track));
+  rows.forEach((row, index) => {
+    const progress = row.querySelector('progress');
+    const value = tracks[index].progress;
+    if (progress && progress.value !== value) {
+      progress.value = value;
+      progress.setAttribute('aria-label', `${Math.round(value)}% downloaded`);
+    }
+  });
+  if (focused && !active.isConnected) {
+    const row = rows.find(item => item.dataset.trackId === focused.dataset.trackId);
+    const label = active.getAttribute('aria-label') || active.textContent;
+    [...(row?.querySelectorAll('button, input') || [])].find(element =>
+      (element.getAttribute('aria-label') || element.textContent) === label)?.focus({preventScroll: true});
+  }
+  updateViewControls();
 }
-$('#csv-files').addEventListener('change',e=>importFiles([...e.target.files]));
-$('#drop-zone').addEventListener('dragover',e=>{e.preventDefault();$('#drop-zone').classList.add('dragging');});
-$('#drop-zone').addEventListener('dragleave',()=>$('#drop-zone').classList.remove('dragging'));
-$('#drop-zone').addEventListener('drop',e=>{e.preventDefault();$('#drop-zone').classList.remove('dragging');importFiles([...e.dataTransfer.files]);});
-$('#spotify-connect').onclick=()=>action($('#spotify-connect'),async()=>{const r=await api('spotify/connect','POST');window.location.assign(r.url);});
-$('#spotify-form').onsubmit=e=>{e.preventDefault();action($('#spotify-form button'),async()=>{const r=await api('import/spotify','POST',{url:$('#spotify-url').value});toast(`${r.name}: ${r.new} new tracks, ${r.duplicates} already in your library.`);$('#spotify-url').value='';});};
-$('#spotify-browse').onclick=()=>action($('#spotify-browse'),async()=>{
-  const playlists=await api('spotify/playlists');$('#spotify-playlists').replaceChildren();
-  if(!playlists.length)$('#spotify-playlists').append(node('p','match-hint','No playlists found. You can still import CSVs.'));
-  for(const p of playlists){const row=node('div','browse-item');const d=node('div');d.append(node('p','',p.name),node('small','',`${p.owner}${p.count!==null?' · '+p.count+' tracks':''}`));row.append(d);const b=node('button','button compact','Import');b.onclick=()=>action(b,async()=>{const r=await api('import/spotify','POST',{url:p.id});toast(`${r.name}: ${r.new} new, ${r.duplicates} already in library.`);});row.append(b);$('#spotify-playlists').append(row);}$('#browse-dialog').showModal();
+
+function trackRow(track) {
+  const row = node('tr');
+  row.dataset.trackId = track.id;
+  const checkCell = node('td', 'selection-col');
+  const check = node('input');
+  check.type = 'checkbox';
+  check.setAttribute('aria-label', `Select ${track.title} by ${track.artist}`);
+  check.onchange = () => {
+    if (!library) return;
+    if (check.checked) selected.add(track.id);
+    else selected.delete(track.id);
+    selectedDownloadable = 0;
+    updateViewControls();
+    refreshSelectionCount();
+  };
+  checkCell.append(check);
+  const trackCell = node('td');
+  const body = node('div', 'track-cell');
+  const identity = node('div', 'track-identity');
+  const title = node('span', 'track-name', track.title);
+  title.title = track.title;
+  identity.append(title, node('p', 'artist-name', track.artist));
+  const metadata = [track.release_year, track.bpm ? `${number(Math.round(track.bpm * 100) / 100)} BPM` : ''].filter(Boolean).join(' · ');
+  if (metadata) {
+    const line = node('p', 'track-metadata', metadata);
+    line.title = metadata;
+    identity.append(line);
+  }
+  body.append(node('span', 'track-art', '♫'), identity);
+  trackCell.append(body);
+  const state = node('td');
+  const badge = node('span', `status ${track.status}`, labels[track.status] || track.status);
+  badge.title = [track.error, track.bulk_warning].filter(Boolean).join(' ');
+  state.append(badge);
+  if (track.status === 'downloading') {
+    const progress = node('progress');
+    progress.max = 100;
+    progress.value = track.progress;
+    progress.setAttribute('aria-label', `${Math.round(track.progress)}% downloaded`);
+    state.append(progress);
+  }
+  const actions = node('td');
+  if (track.status === 'review') {
+    const review = node('button', 'row-button', 'Review');
+    review.onclick = () => action(review, () => openTrackMatches(track.id));
+    actions.append(review);
+  } else if (['ready', 'not_found', 'failed', 'skipped'].includes(track.status)) {
+    const retry = node('button', 'row-button', track.status === 'ready' ? 'Find' : 'Retry');
+    retry.onclick = () => action(retry, async () => {
+      await api(`tracks/${track.id}/retry`, 'POST');
+      await refresh();
+    });
+    actions.append(retry);
+  }
+  if (badge.title) {
+    const details = node('button', 'text-button details-button', 'Details');
+    details.onclick = () => toast(badge.title, Boolean(track.error));
+    actions.append(details);
+  }
+  row.append(checkCell, node('td', 'track-number', ''), trackCell, node('td', 'album-cell', track.album || '—'),
+    node('td', 'genre-cell', track.genres?.join(', ') || '—'), node('td', 'length-cell', formatTime(track.duration_ms)), state, actions);
+  return row;
+}
+
+function updateViewControls() {
+  const button = $('#queue-all');
+  const eligible = selected.size ? selectedDownloadable : library?.downloadable;
+  button.disabled = !library || !eligible || working.has(button);
+  setText('#queue-all', eligible ? `Prepare ${count(eligible, 'track')}` : 'Prepare downloads');
+  button.title = eligible ? 'Search for the best match and one fallback per track.' : 'No eligible tracks in this view.';
+  $('#selection-toolbar').hidden = selected.size === 0;
+  setText('#selection-count', `${number(selected.size)} selected${eligible !== selected.size ? ` · ${number(eligible)} eligible` : ''}`);
+  const rows = [...$('#tracks').children];
+  const checked = rows.filter(row => selected.has(Number(row.dataset.trackId))).length;
+  $('#select-page').checked = Boolean(rows.length && checked === rows.length);
+  $('#select-page').indeterminate = checked > 0 && checked < rows.length;
+  const waitingForPage = !library || page !== renderedPage;
+  $('#select-page').disabled = waitingForPage || !rows.length;
+  $('#previous').disabled = waitingForPage || page === 0;
+  $('#next').disabled = waitingForPage || (page + 1) * pageSize >= library.total;
+  rows.forEach((row, index) => {
+    const checked = selected.has(Number(row.dataset.trackId));
+    row.classList.toggle('selected', checked);
+    const checkbox = row.querySelector('input');
+    if (checkbox.checked !== checked) checkbox.checked = checked;
+    checkbox.disabled = waitingForPage;
+    const position = row.querySelector('.track-number');
+    const label = String(renderedPage * pageSize + index + 1);
+    if (position.textContent !== label) position.textContent = label;
+  });
+}
+
+async function refreshSelectionCount() {
+  const request = ++selectionRequest;
+  if (!selected.size) {
+    updateViewControls();
+    return;
+  }
+  try {
+    const result = await api('bulk/count', 'POST', {...scope(), track_ids: [...selected]});
+    if (request !== selectionRequest) return;
+    selectedDownloadable = result.downloadable;
+  } catch (error) {
+    if (request === selectionRequest) toast(error.message, true);
+  }
+  updateViewControls();
+}
+
+function tags(text) {
+  return text.split(/[,;|]/).map(value => value.trim()).filter(Boolean);
+}
+
+function rangeLabel(from, to, unit = '') {
+  if (from !== undefined && to !== undefined) return `${from}–${to}${unit}`;
+  return from !== undefined ? `From ${from}${unit}` : `Up to ${to}${unit}`;
+}
+
+function renderFilters() {
+  const chips = [];
+  const groups = [
+    ['artist', criteria.artist.split(';').filter(Boolean), 'Artist'],
+    ['genre', tags(criteria.genre), 'Include'],
+    ['exclude_genre', tags(criteria.exclude_genre), 'Exclude'],
+  ];
+  for (const [field, values, label] of groups) {
+    for (const value of values) chips.push([`${label} · ${value}`, () => {
+      criteria[field] = values.filter(entry => entry !== value).join(field === 'artist' ? ';' : ', ');
+    }]);
+  }
+  for (const [field, unit, label] of [['year', '', 'Year'], ['bpm', ' BPM', 'Tempo']]) {
+    const from = criteria[`${field}_from`], to = criteria[`${field}_to`];
+    if (from !== undefined || to !== undefined) chips.push([`${label} · ${rangeLabel(from, to, unit)}`, () => {
+      delete criteria[`${field}_from`];
+      delete criteria[`${field}_to`];
+    }]);
+  }
+  const active = $('#applied-filters');
+  const key = JSON.stringify(chips.map(([label]) => label));
+  if (active.dataset.key !== key) {
+    active.dataset.key = key;
+    active.replaceChildren(...chips.map(([caption, remove]) => {
+      const button = node('button', 'tag tag-active', `${caption} ×`);
+      button.setAttribute('aria-label', `Remove ${caption}`);
+      button.onclick = () => { remove(); updateAppliedFilters(); };
+      return button;
+    }));
+    if (chips.length) {
+      const clear = node('button', 'text-button', 'Clear filters');
+      clear.onclick = () => { criteria = {...defaults}; updateAppliedFilters(); };
+      active.append(clear);
+    }
+  }
+  active.hidden = !chips.length;
+  $('#track-filter-count').hidden = !chips.length;
+  setText('#track-filter-count', String(chips.length));
+  const missing = library?.missing_metadata || {};
+  const notes = [];
+  if ((criteria.exclude_genre || criteria.genre) && missing.genre) {
+    notes.push(`${count(missing.genre, 'track')} ${missing.genre === 1 ? 'has' : 'have'} no genre tags in this view’s library. ${criteria.keep_unknown_genre && !criteria.genre ? 'Untagged tracks may include excluded genres.' : 'The genre filter leaves them out.'}`);
+  }
+  if ((criteria.bpm_from || criteria.bpm_to) && missing.bpm) {
+    notes.push(`${count(missing.bpm, 'track')} ${missing.bpm === 1 ? 'has' : 'have'} unknown BPM. ${criteria.keep_unknown_bpm ? 'The BPM filter keeps them.' : 'The BPM filter leaves them out.'}`);
+  }
+  if ((criteria.year_from || criteria.year_to) && missing.year) {
+    notes.push(`${count(missing.year, 'track')} ${missing.year === 1 ? 'has' : 'have'} unknown release year.`);
+  }
+  if (!notes.length && playlist !== null && missing.total && missing.genre === missing.total && missing.bpm === missing.total) {
+    notes.push('This playlist has no genre or BPM data. Add a metadata CSV from Filters.');
+  }
+  setText('#metadata-coverage', notes.join(' '));
+  $('#metadata-coverage').hidden = !notes.length;
+  if (!$('#filter-panel').hidden) renderFilterCoverage();
+}
+
+function applyViewChange() {
+  resetView();
+  renderViewHeading();
+  renderFilters();
+  loadTracks();
+}
+
+function updateAppliedFilters() {
+  if (!$('#filter-panel').hidden) setFilterDraft(criteria);
+  applyViewChange();
+  $('#open-filters').focus();
+}
+
+function closeArtistChoices() {
+  clearTimeout(artistTimer);
+  choiceRequest++;
+  artistChoices = [];
+  $('#artist-picker').hidden = true;
+  $('#artist-choices').replaceChildren();
+}
+
+async function loadArtistChoices(query) {
+  const request = ++choiceRequest;
+  const params = new URLSearchParams({query});
+  if (playlist !== null) params.set('playlist_id', playlist);
+  const feedback = $('#artist-feedback');
+  try {
+    const choices = await api(`filter-choices/artist?${params}`);
+    if (request !== choiceRequest || $('#filter-panel').hidden) return;
+    artistChoices = choices.filter(item => !draftArtists.includes(item.name));
+    $('#artist-choices').replaceChildren(...artistChoices.map(item => {
+      const option = node('li');
+      const button = node('button', 'artist-choice');
+      button.type = 'button';
+      button.append(node('span', '', item.name), node('small', '', count(item.track_count, 'track')));
+      button.onclick = () => addDraftArtist(item.name);
+      option.append(button);
+      return option;
+    }));
+    setText('#artist-feedback', choices.length ? 'These artists are already selected.' : 'No matching artists.');
+    feedback.hidden = artistChoices.length > 0;
+  } catch (error) {
+    if (request === choiceRequest) {
+      setText('#artist-feedback', error.message);
+      feedback.hidden = false;
+    }
+  }
+}
+
+function filterError(message = '') {
+  setText('#filter-error', message);
+  $('#filter-error').hidden = !message;
+}
+
+function renderDraftArtists() {
+  $('#draft-artists').replaceChildren(...draftArtists.map(name => {
+    const remove = node('button', 'tag tag-active', `${name} ×`);
+    remove.type = 'button';
+    remove.setAttribute('aria-label', `Remove artist ${name}`);
+    remove.onclick = () => {
+      draftArtists = draftArtists.filter(artist => artist !== name);
+      renderDraftArtists();
+      $('#artist-input').focus();
+    };
+    return remove;
+  }));
+}
+
+function addDraftArtist(name) {
+  const input = $('#artist-input');
+  if (name.includes(';') || [...draftArtists, name].join(';').length > 2000) {
+    filterError('This artist cannot be added to the filter.');
+    return false;
+  }
+  if (!draftArtists.includes(name)) draftArtists.push(name);
+  input.value = '';
+  input.focus({preventScroll: true});
+  closeArtistChoices();
+  filterError();
+  renderDraftArtists();
+  return true;
+}
+
+function setFilterDraft(values) {
+  const form = $('#metadata-filters');
+  form.reset();
+  closeArtistChoices();
+  draftArtists = values.artist.split(';').filter(Boolean);
+  for (const key of ['genre', 'exclude_genre', 'year_from', 'year_to', 'bpm_from', 'bpm_to']) form.elements[key].value = values[key] ?? '';
+  form.elements.keep_unknown_bpm.checked = values.keep_unknown_bpm;
+  form.elements.keep_unknown_genre.checked = values.keep_unknown_genre;
+  renderDraftArtists();
+  syncGenreShortcuts();
+  filterError();
+}
+
+function syncGenreShortcuts() {
+  const excluded = tags($('#metadata-filters').elements.exclude_genre.value).map(value => value.toLowerCase());
+  for (const button of document.querySelectorAll('[data-genre]')) {
+    const active = excluded.includes(button.dataset.genre);
+    button.classList.toggle('tag-active', active);
+    button.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function renderFilterCoverage() {
+  const missing = library?.missing_metadata;
+  setText('#genre-coverage', missing?.genre ? `${count(missing.genre, 'track')} without genre tags.` : '');
+  setText('#bpm-coverage', missing?.bpm ? `${count(missing.bpm, 'track')} without BPM.` : '');
+  $('#metadata-upload').hidden = playlist === null || !(missing?.genre || missing?.bpm || working.has($('#open-metadata-csv')));
+}
+
+function showFilters() {
+  setFilterDraft(criteria);
+  setText('#metadata-upload-status', 'Matches rows by Spotify ID or ISRC.');
+  renderFilterCoverage();
+  $('#filter-panel').hidden = false;
+  $('#open-filters').setAttribute('aria-expanded', 'true');
+}
+
+function hideFilters(restoreFocus = true) {
+  if ($('#filter-panel').hidden) return;
+  closeArtistChoices();
+  $('#filter-panel').hidden = true;
+  $('#open-filters').setAttribute('aria-expanded', 'false');
+  if (restoreFocus) $('#open-filters').focus({preventScroll: true});
+}
+
+function selectArtistFromInput() {
+  const input = $('#artist-input');
+  const query = input.value.trim().toLocaleLowerCase();
+  if (!query) return true;
+  const exact = artistChoices.find(item => item.name.toLocaleLowerCase() === query);
+  const choice = exact || (artistChoices.length === 1 ? artistChoices[0] : null);
+  if (choice) return addDraftArtist(choice.name);
+  filterError('Choose an artist from the results or clear the search.');
+  input.focus();
+  return false;
+}
+
+function matchDetails(candidate) {
+  const details = node('div');
+  const parts = candidate.filename.replaceAll('\\', '/').split('/');
+  details.append(node('p', 'match-file', parts.pop()), node('p', 'match-meta',
+    `${candidate.format.toUpperCase()}${candidate.bitrate ? ` · ${candidate.bitrate} kbps` : ''} · ${formatTime(candidate.length * 1000)} · ${candidate.username}`),
+    node('p', 'match-directory', parts.join(' / ')));
+  return details;
+}
+
+function showMatches(track) {
+  setText('#match-title', track.title);
+  setText('#match-artist', track.artist);
+  const list = $('#matches');
+  const feedback = node('p', 'review-error');
+  feedback.setAttribute('role', 'alert');
+  list.replaceChildren(feedback);
+  for (const [index, candidate] of track.candidates.entries()) {
+    const item = node('div', 'match-item');
+    const download = node('button', 'button primary', 'Download');
+    download.onclick = () => action(download, async () => {
+      const result = await api(`tracks/${track.id}/download`, 'POST', {index});
+      $('#matches-dialog').close();
+      toast(result.error || 'Download sent to slskd.', result.status === 'failed');
+      await refresh();
+    }, message => { feedback.textContent = message; });
+    item.append(matchDetails(candidate), download);
+    list.append(item);
+  }
+  const skip = node('button', 'text-button', 'Skip this track');
+  skip.onclick = () => action(skip, async () => {
+    await api(`tracks/${track.id}/skip`, 'POST');
+    $('#matches-dialog').close();
+    await refresh();
+  }, message => { feedback.textContent = message; });
+  list.append(skip);
+  $('#matches-dialog').showModal();
+}
+
+async function openTrackMatches(id) {
+  const track = await api(`tracks/${id}`);
+  if (track.status !== 'review') throw new Error('This track is no longer waiting for review.');
+  showMatches(track);
+}
+
+function renderBulkSwitch() {
+  const batches = overview?.bulk_batches || [];
+  const select = $('#bulk-switch');
+  const key = batches.map(batch => batch.id).join(',');
+  if (select.dataset.batches !== key) {
+    select.dataset.batches = key;
+    select.replaceChildren(...batches.map(batch => new Option(`${batch.name} · ${new Date(batch.created_at * 1000).toLocaleString()}`, batch.id)));
+  }
+  if (bulkId && select.value !== String(bulkId)) select.value = String(bulkId);
+  $('#bulk-switch-label').hidden = batches.length < 2;
+}
+
+function batchSummary(plan) {
+  if (plan.confirmed_count === null) {
+    const summary = [`${number(plan.total - plan.searching)} of ${count(plan.total, 'track')} searched`];
+    if (plan.ready) summary.push(`${number(plan.ready)} ready`);
+    return summary.join(' · ');
+  }
+  const summary = [[plan.searching, 'to search'], [plan.transferring, 'queued or transferring'], [plan.collected, 'collected']];
+  return summary.filter(([n]) => n).map(([n, label]) => `${number(n)} ${label}`).join(' · ') || 'Batch finished';
+}
+
+function sourceDetails(label, candidate) {
+  const cell = node('div', 'bulk-source');
+  cell.append(node('span', 'source-label', label));
+  if (!candidate) {
+    cell.append(node('span', 'source-description', 'None found'));
+    return cell;
+  }
+  const detail = node('details');
+  const summary = node('summary', 'source-description', `${candidate.format.toUpperCase()}${candidate.bitrate && candidate.format === 'mp3' ? ` · ${candidate.bitrate}` : ''} · ${candidate.username}`);
+  summary.title = candidate.filename;
+  detail.append(summary, matchDetails(candidate));
+  cell.append(detail);
+  return cell;
+}
+
+function bulkTrack(track, previous) {
+  const row = node('article', 'bulk-track');
+  row.dataset.trackId = track.id;
+  const identity = node('div', 'bulk-track-heading');
+  const title = node('div', 'bulk-identity');
+  title.append(node('strong', '', track.title), node('p', '', track.artist));
+  const state = track.status === 'review' ? (track.bulk_best ? 'Ready' : 'Uncertain') : labels[track.status];
+  identity.append(title, node('span', `status ${track.status}`, state));
+  row.append(identity);
+  if (track.bulk_best || track.selected) {
+    const sources = node('div', 'bulk-sources');
+    if (track.bulk_best) sources.append(sourceDetails('Best match', track.bulk_best), sourceDetails('Fallback', track.bulk_fallback));
+    else sources.append(sourceDetails('Selected file', track.selected));
+    row.append(sources);
+  }
+  if (track.error || track.bulk_warning) row.append(node('p', 'bulk-warning', [track.bulk_warning, track.error].filter(Boolean).join(' ')));
+  if (track.status === 'review' && !track.bulk_best) {
+    const review = node('button', 'text-button', 'Review file choices');
+    review.onclick = () => action(review, () => openTrackMatches(track.id), setBulkError);
+    row.append(review);
+  }
+  if (previous) {
+    const sources = [...previous.querySelectorAll('details')];
+    row.querySelectorAll('details').forEach((detail, index) => {
+      detail.open = sources[index]?.open || false;
+    });
+  }
+  return row;
+}
+
+function renderBulk(plan) {
+  const confirmed = plan.confirmed_count !== null;
+  const summary = batchSummary(plan);
+  setText('#batch-banner-name', plan.name);
+  setText('#batch-banner-state', summary + (plan.attention_count ? ` · ${number(plan.attention_count)} to check` : ''));
+  $('#batch-banner').hidden = false;
+  setText('#open-batch', confirmed ? 'View progress' : 'Review batch');
+  if (!$('#bulk-dialog').open) return;
+
+  setText('#bulk-title', plan.name);
+  setText('#bulk-summary', summary);
+  const progress = $('#bulk-progress');
+  progress.max = plan.total || 1;
+  progress.value = plan.total - plan.searching;
+  progress.hidden = !plan.searching;
+  const policy = plan.searching
+    ? 'Approve the best strong match and one fallback for each track as sources are found.'
+    : plan.ready ? 'Confirm the best strong match and the fallback shown for each eligible track.' : 'The search finished with no strong matches.';
+  setText('#bulk-notes', confirmed ? 'The fallback runs after a confirmed failure. Download progress continues when you close this window.'
+    : `${policy} Uncertain tracks stay in review. A fallback is tried once after a confirmed failure.`);
+  const warnings = [[plan.no_fallback, 'without a fallback'], [plan.fallback_used, 'using the fallback'],
+    [plan.uncertain, 'uncertain'], [plan.missing, 'not found'], [plan.failed, 'failed']];
+  const warningText = warnings.filter(([n]) => n).map(([n, text]) => `${number(n)} ${text}`).join(' · ');
+  setText('#bulk-warning-summary', warningText);
+  $('#bulk-warning-summary').hidden = !warningText;
+  setText('#bulk-attention-count', `(${number(plan.attention_count)})`);
+
+  const results = $('#bulk-matches');
+  if (plan.items.length) renderList(results, plan.items, bulkTrack);
+  else if (!results.querySelector('.bulk-empty')) results.replaceChildren(node('p', 'bulk-empty', 'No tracks to show here.'));
+  const total = plan.listed_total ?? plan.total;
+  setText('#bulk-page-count', total ? `${number(bulkPage * bulkPageSize + 1)}–${number(bulkPage * bulkPageSize + plan.items.length)} of ${number(total)}` : '');
+  updateBulkControls();
+}
+
+function updateBulkControls() {
+  const confirm = $('#bulk-confirm');
+  const pending = working.has(confirm) || working.has($('#bulk-cancel'));
+  const confirmed = bulkPlan?.confirmed_count != null;
+  confirm.hidden = confirmed;
+  confirm.disabled = pending || !(bulkPlan?.revision || bulkPlan?.streaming_revision);
+  setText('#bulk-confirm', bulkPlan?.revision ? `Confirm ${count(bulkPlan.ready, 'download')}` : bulkPlan?.streaming_revision ? 'Confirm as matches are found' : 'Confirm downloads');
+  $('#bulk-cancel').hidden = !bulkPlan || confirmed;
+  $('#bulk-cancel').disabled = pending;
+  $('#bulk-switch').disabled = pending;
+  $('#bulk-previous').disabled = pending || bulkPage === 0;
+  $('#bulk-next').disabled = pending || !bulkPlan || (bulkPage + 1) * bulkPageSize >= (bulkPlan.listed_total ?? bulkPlan.total);
+}
+
+function setBulkError(message = '') {
+  setText('#bulk-error', message);
+  $('#bulk-error').hidden = !message;
+}
+
+async function refreshBulk() {
+  const batches = overview?.bulk_batches || [];
+  if (!bulkId && batches.length) bulkId = batches[0].id;
+  if (!bulkId) return;
+  const request = ++bulkRequest;
+  const attention = $('#bulk-attention').checked;
+  try {
+    const params = new URLSearchParams({limit: bulkPageSize, offset: bulkPage * bulkPageSize, attention});
+    const plan = await api(`bulk/${bulkId}?${params}`);
+    if (request !== bulkRequest) return;
+    if (bulkPage && !plan.items.length) {
+      bulkPage = Math.max(0, Math.ceil((plan.listed_total ?? plan.total) / bulkPageSize) - 1);
+      return refreshBulk();
+    }
+    bulkPlan = plan;
+    renderBulk(plan);
+  } catch (error) {
+    if (request === bulkRequest) {
+      if ($('#bulk-dialog').open) setBulkError(error.message);
+      else if (!batches.some(batch => batch.id === bulkId)) $('#batch-banner').hidden = true;
+    }
+  }
+}
+
+async function showBulk(id) {
+  bulkId = id;
+  bulkPage = 0;
+  bulkPlan = null;
+  $('#bulk-attention').checked = false;
+  setBulkError();
+  setText('#bulk-title', 'Download batch');
+  setText('#bulk-summary', 'Loading batch…');
+  setText('#bulk-notes', '');
+  setText('#bulk-page-count', '');
+  $('#bulk-progress').hidden = true;
+  $('#bulk-warning-summary').hidden = true;
+  $('#bulk-matches').replaceChildren();
+  renderBulkSwitch();
+  updateBulkControls();
+  if (!$('#bulk-dialog').open) $('#bulk-dialog').showModal();
+  await refreshBulk();
+}
+
+async function importFiles(files) {
+  if (!files.length) return;
+  const data = new FormData();
+  for (const file of files) data.append('files', file);
+  setText('#drop-zone b', 'Importing…');
+  try {
+    const result = await api('import/csv', 'POST', data);
+    toast(result.results.map(item => item.error ? `${item.name} · ${item.error}` : `${item.name} · ${count(item.new, 'new track')}`).join(' · '),
+      result.results.some(item => item.error));
+    await refresh();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    setText('#drop-zone b', 'Choose CSV files');
+    $('#csv-files').value = '';
+  }
+}
+
+async function connectSpotify(forLikedSongs = false) {
+  const result = await api('spotify/connect', 'POST', {import_liked_songs: forLikedSongs});
+  window.location.assign(result.url);
+}
+
+async function startLikedSongs() {
+  likedRequested = true;
+  try {
+    const state = await api('import/spotify/liked-songs/start', 'POST');
+    overview.spotify.liked_songs_import = state;
+    renderSpotify(overview.spotify, state);
+    await refresh();
+  } catch (error) {
+    likedRequested = false;
+    setText('#liked-progress', error.message);
+    $('#liked-progress').classList.add('warning-text');
+    throw error;
+  }
+}
+
+$('#spotify-liked').onclick = () => action($('#spotify-liked'), async () => {
+  if (!overview) overview = await api('status');
+  if (overview.spotify.liked_songs_access) await startLikedSongs();
+  else await connectSpotify(true);
 });
-$('#all-tracks').onclick=()=>{playlist=null;page=0;refresh();};
-$('#select-page').onchange=e=>{for(const t of trackItems){if(e.target.checked)selectedTracks.set(t.id,t);else selectedTracks.delete(t.id);}updateSelection();};
-$('#clear-selection').onclick=()=>{selectedTracks.clear();updateSelection();};
-$('#select-artists').onclick=()=>action($('#select-artists'),async()=>{
-  artistPlaylist=playlist;const params=new URLSearchParams();if(artistPlaylist!==null)params.set('playlist_id',artistPlaylist);
-  artistItems=await api('artists?'+params);selectedArtists.clear();$('#artist-search').value='';
-  const current=overview.playlists.find(p=>p.id===artistPlaylist);$('#artists-scope').textContent=`Add all tracks by these artists from ${current?current.name:'your library'}, including tracks on other pages.`;
-  renderArtists();updateArtistSelection();$('#artists-dialog').showModal();
-});
-$('#artist-search').oninput=renderArtists;
-$('#add-artists').onclick=()=>action($('#add-artists'),async()=>{
-  const result=await api('tracks/selection','POST',{artists:[...selectedArtists],playlist_id:artistPlaylist});let added=0;
-  for(const track of result.items){if(!selectedTracks.has(track.id))added++;selectedTracks.set(track.id,track);}
-  updateSelection();$('#artists-dialog').close();toast(`${added} ${added===1?'track':'tracks'} added to your selection.`);
-});
-$('#find-selected').onclick=()=>action($('#find-selected'),async()=>{
-  const tracks=await reloadSelection();if(!tracks.length)return;
-  const result=await api('queue','POST',{track_ids:tracks.map(t=>t.id),retry:true});
-  toast(result.queued?`${result.queued} selected tracks added to the search queue. ${overview.settings.auto_download?'Strong matches will download automatically.':'Use Review selected when matches are ready.'}`:'Selected tracks are already searching, awaiting review, transferring, or collected.');
-});
-$('#review-selected').onclick=()=>action($('#review-selected'),async()=>{
-  const tracks=await reloadSelection();reviewTracks=tracks.filter(t=>t.status==='review'&&t.candidates.length);chosenFiles.clear();
-  if(!reviewTracks.length){toast('No selected tracks have matches awaiting review. Use Find selected to search for missing tracks first.');return;}
-  $('#batch-review-summary').textContent=`${reviewTracks.length} of ${tracks.length} selected tracks awaiting review.`;
-  renderBatchReview();$('#batch-review-dialog').showModal();
-});
-$('#download-selected').onclick=downloadChosenFiles;
-document.querySelectorAll('.filter').forEach(b=>b.onclick=()=>{filter=b.dataset.status;page=0;document.querySelectorAll('.filter').forEach(n=>n.classList.toggle('active',n===b));refresh();});
-$('#search').oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>{page=0;refresh();},250);};
-$('#previous').onclick=()=>{page=Math.max(0,page-1);refresh();};$('#next').onclick=()=>{page++;refresh();};
-$('#queue-all').onclick=()=>action($('#queue-all'),async()=>{const r=await api('queue','POST',{playlist_id:playlist});toast(`${r.queued} tracks added to the search queue. ${overview.settings.auto_download?'Strong matches will download automatically.':'Open Review matches to choose files before they download.'}`);});
-$('#retry-all').onclick=()=>action($('#retry-all'),async()=>{const r=await api('queue','POST',{playlist_id:playlist,retry:true});toast(`${r.queued} tracks added to the search queue.`);});
-$('#pause-queue').onclick=()=>action($('#pause-queue'),async()=>{await api('queue/'+(overview.settings.queue_running?'pause':'resume'),'POST');});
-$('#scan-library').onclick=()=>action($('#scan-library'),async()=>{toast('Scanning configured music folders…');const r=await api('library/scan','POST');toast(`${r.indexed} tagged files indexed; ${r.matched} tracks matched. ${r.untagged} untagged, ${r.errors} unreadable.${r.warnings.length?' '+r.warnings.join(' '):''}`);});
-$('#open-settings').onclick=()=>{
-  for(const [key,value] of Object.entries(overview.settings)){const input=$('#settings-form').elements.namedItem(key);if(input){if(input.type==='checkbox')input.checked=value;else input.value=value;}}
-  $('#redirect-uri').textContent=overview.spotify.redirect_uri;$('#music-dirs').textContent=overview.music_dirs.join('; ');$('#settings-dialog').showModal();
+$('#spotify-connect').onclick = () => action($('#spotify-connect'), () => connectSpotify());
+$('#spotify-form').onsubmit = event => {
+  event.preventDefault();
+  action($('#spotify-form button'), async () => {
+    const result = await api('import/spotify', 'POST', {url: $('#spotify-url').value.trim()});
+    $('#spotify-url').value = '';
+    toast(`${result.name} · ${count(result.new, 'new track')}`);
+    selectPlaylist(result.playlist_id, {scroll: true});
+    await refresh();
+  });
 };
-$('#settings-form').onsubmit=e=>{e.preventDefault();action($('#settings-form button[type="submit"]'),async()=>{const data=Object.fromEntries(new FormData(e.target));for(const key of ['min_bitrate','duration_tolerance','search_seconds','search_workers','max_inflight'])data[key]=Number(data[key]);data.auto_download=e.target.elements.auto_download.checked;await api('settings','PUT',data);$('#settings-dialog').close();toast('Preferences saved. They apply to new searches.');});};
-$('#spotify-disconnect').onclick=()=>action($('#spotify-disconnect'),async()=>{await api('spotify/disconnect','POST');toast('Spotify disconnected. Imported playlists remain in your library.');});
-document.querySelectorAll('.close-dialog').forEach(b=>b.onclick=()=>b.closest('dialog').close());
-document.querySelectorAll('dialog').forEach(d=>d.addEventListener('click',e=>{if(e.target===d){const r=d.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)d.close();}}));
-async function checkSlskd(){try{const r=await api('slskd/status');const connected=r.reachable&&r.session?.isLoggedIn;$('#slskd-state').textContent=connected?'Soulseek connected':r.reachable?'slskd online · check login':'slskd offline';$('#slskd-dot').classList.toggle('offline',!connected);}catch(e){$('#slskd-state').textContent='slskd offline';$('#slskd-dot').classList.add('offline');}}
-const authResult=new URLSearchParams(window.location.search).get('spotify');
-if(authResult){toast(authResult==='connected'?'Spotify connected. Import a playlist to get started.':authResult==='denied'?'Spotify login was cancelled. CSV import is always available.':'Spotify login failed. Check the exact redirect URI and reconnect.',authResult==='failed');history.replaceState({},'', '/');}
-refresh();checkSlskd();setInterval(()=>{if(!document.hidden)refresh();},4000);setInterval(()=>{if(!document.hidden)checkSlskd();},30000);
+$('#spotify-browse').onclick = () => action($('#spotify-browse'), async () => {
+  const playlists = await api('spotify/playlists');
+  $('#spotify-playlists').replaceChildren(...playlists.map(item => {
+    const row = node('div', 'browse-item');
+    const text = node('div');
+    text.append(node('p', '', item.name), node('small', '', item.owner));
+    const button = node('button', 'button compact', 'Import');
+    button.onclick = () => action(button, async () => {
+      const result = await api('import/spotify', 'POST', {url: item.id});
+      $('#browse-dialog').close();
+      selectPlaylist(result.playlist_id, {scroll: true});
+      await refresh();
+    });
+    row.append(text, button);
+    return row;
+  }));
+  if (!playlists.length) $('#spotify-playlists').append(node('p', 'facet-note', 'No Spotify playlists found.'));
+  $('#browse-dialog').showModal();
+});
+
+$('#csv-files').onchange = event => importFiles([...event.target.files]);
+$('#drop-zone').ondragover = event => { event.preventDefault(); $('#drop-zone').classList.add('dragging'); };
+$('#drop-zone').ondragleave = () => $('#drop-zone').classList.remove('dragging');
+$('#drop-zone').ondrop = event => {
+  event.preventDefault();
+  $('#drop-zone').classList.remove('dragging');
+  importFiles([...event.dataTransfer.files]);
+};
+$('#all-tracks').onclick = () => { selectPlaylist(null, {scroll: true}); loadTracks(); };
+for (const tab of document.querySelectorAll('.filter')) {
+  tab.onclick = () => { statusFilter = tab.dataset.status; applyViewChange(); };
+}
+$('#search').oninput = () => {
+  resetView();
+  queryTimer = setTimeout(loadTracks, 230);
+};
+$('#open-filters').onclick = () => {
+  if ($('#filter-panel').hidden) showFilters();
+  else hideFilters();
+};
+$('#close-filters').onclick = () => hideFilters();
+$('#filter-panel').onkeydown = event => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    hideFilters();
+  }
+};
+$('#open-metadata-csv').onclick = () => $('#metadata-csv').click();
+$('#metadata-csv').onchange = event => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file || playlist === null) return;
+  action($('#open-metadata-csv'), async () => {
+    const data = new FormData();
+    data.append('file', file);
+    setText('#metadata-upload-status', 'Matching CSV rows to this playlist…');
+    const result = await api(`playlists/${playlist}/metadata`, 'POST', data);
+    setText('#metadata-upload-status', result.updated ? `Updated ${count(result.updated, 'track')}.` : 'No new metadata matched the tracks in this playlist.');
+    if (result.updated) toast(`Updated metadata for ${count(result.updated, 'track')}.`);
+    await loadTracks();
+  }, message => setText('#metadata-upload-status', message));
+};
+$('#reset-filter-draft').onclick = () => {
+  setFilterDraft(defaults);
+  if (JSON.stringify(criteria) !== JSON.stringify(defaults)) {
+    criteria = {...defaults};
+    applyViewChange();
+  }
+};
+$('#artist-input').oninput = () => {
+  const query = $('#artist-input').value.trim();
+  closeArtistChoices();
+  filterError();
+  if (!query) return;
+  $('#artist-picker').hidden = false;
+  $('#artist-feedback').hidden = false;
+  setText('#artist-feedback', 'Finding artists…');
+  artistTimer = setTimeout(() => loadArtistChoices(query), 160);
+};
+$('#artist-input').onkeydown = event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    selectArtistFromInput();
+  } else if (event.key === 'ArrowDown' && artistChoices.length) {
+    event.preventDefault();
+    $('#artist-choices button').focus();
+  }
+};
+$('#metadata-filters').elements.exclude_genre.oninput = syncGenreShortcuts;
+for (const button of document.querySelectorAll('[data-genre]')) {
+  button.onclick = () => {
+    const input = $('#metadata-filters').elements.exclude_genre;
+    const values = tags(input.value);
+    const genre = button.dataset.genre;
+    const active = values.some(value => value.toLowerCase() === genre);
+    input.value = (active ? values.filter(value => value.toLowerCase() !== genre) : [...values, genre]).join(', ');
+    syncGenreShortcuts();
+  };
+}
+$('#metadata-filters').onsubmit = event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  if (!selectArtistFromInput()) return;
+  const next = {...defaults, artist: draftArtists.join(';'), keep_unknown_bpm: form.elements.keep_unknown_bpm.checked,
+    keep_unknown_genre: form.elements.keep_unknown_genre.checked};
+  for (const field of ['genre', 'exclude_genre']) next[field] = tags(form.elements[field].value).join(', ');
+  for (const field of ['year_from', 'year_to', 'bpm_from', 'bpm_to']) {
+    if (form.elements[field].value) next[field] = Number(form.elements[field].value);
+  }
+  if (next.year_from > next.year_to || next.bpm_from > next.bpm_to) {
+    filterError('The end of each range must be at or above its start.');
+    return;
+  }
+  hideFilters();
+  if (JSON.stringify(criteria) !== JSON.stringify(next)) {
+    criteria = next;
+    applyViewChange();
+  }
+};
+$('#select-page').onchange = event => {
+  for (const track of library?.items || []) {
+    if (event.target.checked) selected.add(track.id);
+    else selected.delete(track.id);
+  }
+  selectedDownloadable = 0;
+  updateViewControls();
+  refreshSelectionCount();
+};
+$('#clear-selection').onclick = () => { selected.clear(); refreshSelectionCount(); };
+$('#previous').onclick = () => { page = Math.max(0, page - 1); loadTracks(); };
+$('#next').onclick = () => { page++; loadTracks(); };
+$('#queue-all').onclick = () => action($('#queue-all'), async () => {
+  const body = scope();
+  if (selected.size) body.track_ids = [...selected];
+  const batch = await api('bulk', 'POST', body);
+  selected.clear();
+  await showBulk(batch.id);
+  await refresh();
+});
+$('#view-bulk').onclick = () => { if (overview?.bulk_batches.length) showBulk(overview.bulk_batches[0].id); };
+$('#open-batch').onclick = () => showBulk(bulkId);
+$('#bulk-switch').onchange = event => showBulk(Number(event.target.value));
+$('#bulk-attention').onchange = () => { bulkPage = 0; refreshBulk(); };
+for (const [selector, step] of [['#bulk-previous', -1], ['#bulk-next', 1]]) {
+  $(selector).onclick = () => { bulkPage += step; $('#bulk-matches').scrollTop = 0; refreshBulk(); };
+}
+$('#bulk-confirm').onclick = () => action($('#bulk-confirm'), async () => {
+  const plan = bulkPlan;
+  const revision = plan.revision || plan.streaming_revision;
+  if (!revision) return;
+  setBulkError();
+  await api(`bulk/${plan.id}/confirm`, 'POST', {revision, approve_remaining: !plan.revision});
+  await refreshBulk();
+  await refresh();
+}, message => { setBulkError(message); refreshBulk(); });
+$('#bulk-cancel').onclick = () => action($('#bulk-cancel'), async () => {
+  await api(`bulk/${bulkId}/cancel`, 'POST');
+  bulkId = null;
+  bulkPlan = null;
+  $('#batch-banner').hidden = true;
+  $('#bulk-dialog').close();
+  await refresh();
+}, setBulkError);
+$('#pause-queue').onclick = () => action($('#pause-queue'), async () => {
+  await api(`queue/${overview.settings.queue_running ? 'pause' : 'resume'}`, 'POST');
+  await refresh();
+});
+
+$('#scan-library').onclick = () => action($('#scan-library'), async () => {
+  toast('Scanning configured music folders…');
+  const result = await api('library/scan', 'POST');
+  toast(`${count(result.indexed, 'tagged file')} indexed · ${count(result.matched, 'track')} matched. ${result.warnings.join(' ')}`);
+  await refresh();
+});
+$('#open-settings').onclick = () => action($('#open-settings'), async () => {
+  if (!overview) overview = await api('status');
+  const elements = $('#settings-form').elements;
+  for (const [key, value] of Object.entries(overview.settings)) {
+    const input = elements.namedItem(key);
+    if (!input) continue;
+    if (input.type === 'checkbox') input.checked = value;
+    else input.value = value;
+  }
+  setText('#redirect-uri', overview.spotify.redirect_uri);
+  setText('#music-dirs', overview.music_dirs.join(' · '));
+  $('#settings-dialog').showModal();
+});
+$('#settings-form').onsubmit = event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  action(form.querySelector('[type="submit"]'), async () => {
+    const data = Object.fromEntries(new FormData(form));
+    for (const key of ['min_bitrate', 'duration_tolerance', 'search_seconds', 'search_workers', 'max_inflight']) data[key] = Number(data[key]);
+    data.auto_download = form.elements.auto_download.checked;
+    await api('settings', 'PUT', data);
+    $('#settings-dialog').close();
+    toast('Preferences saved.');
+    await refresh();
+  });
+};
+$('#spotify-disconnect').onclick = () => action($('#spotify-disconnect'), async () => {
+  await api('spotify/disconnect', 'POST');
+  $('#settings-dialog').close();
+  await refresh();
+});
+for (const button of document.querySelectorAll('.close-dialog')) {
+  button.onclick = () => button.closest('dialog').close();
+}
+for (const dialog of document.querySelectorAll('dialog')) {
+  const isBackdrop = event => {
+    if (event.target !== dialog) return false;
+    const bounds = dialog.getBoundingClientRect();
+    return event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom;
+  };
+  let pressedBackdrop = false;
+  dialog.addEventListener('pointerdown', event => { pressedBackdrop = isBackdrop(event); });
+  dialog.addEventListener('click', event => {
+    if (pressedBackdrop && isBackdrop(event)) dialog.close();
+    pressedBackdrop = false;
+  });
+}
+
+async function checkSlskd() {
+  const result = await api('slskd/status').catch(() => ({}));
+  slskdConnected = Boolean(result.reachable && result.session?.isLoggedIn);
+  setText('#slskd-state', slskdConnected ? 'Soulseek connected' : result.reachable ? 'Soulseek login needed' : 'slskd offline');
+  $('#slskd-dot').classList.toggle('offline', !slskdConnected);
+  renderQueueNote();
+}
+
+async function start() {
+  const auth = new URLSearchParams(location.search).get('spotify');
+  if (auth) history.replaceState({}, '', '/');
+  likedRequested = auth === 'liked';
+  await refresh();
+  if (auth === 'denied' || auth === 'failed') {
+    toast(auth === 'denied' ? 'Spotify authorization was cancelled.' : 'Spotify login failed. Check the redirect URI in Preferences.', true);
+  }
+}
+
+start();
+checkSlskd();
+setInterval(() => { if (!document.hidden) refresh(); }, 4000);
+setInterval(() => { if (!document.hidden) checkSlskd(); }, 20000);

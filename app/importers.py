@@ -2,7 +2,7 @@ import csv
 import io
 import re
 
-from .models import Track, spotify_id
+from .models import Track, genre_tags, release_year, spotify_id, tempo
 
 
 def parse_csv(data: bytes) -> tuple[list[Track], int]:
@@ -27,7 +27,8 @@ def parse_csv(data: bytes) -> tuple[list[Track], int]:
             return next((row[k] for k in keys if row.get(k)), '')
         title, artist = get('track name', 'title', 'name'), get('artist name(s)', 'artists', 'artist')
         uri = get('track uri', 'spotify uri', 'spotify_id', 'uri', 'url')
-        if not title or not artist or uri.startswith(('spotify:episode:', 'spotify:local:')):
+        artists = [a.strip() for a in artist.split(';') if a.strip()]
+        if not title or not artists or uri.startswith(('spotify:episode:', 'spotify:local:')):
             skipped += 1
             continue
         try:
@@ -39,9 +40,13 @@ def parse_csv(data: bytes) -> tuple[list[Track], int]:
                     duration = int(sum(p * 60 ** i for i, p in enumerate(reversed(parts))) * 1000)
                 elif seconds:
                     duration = int(float(seconds) * 1000)
-        except ValueError:
+        except (ValueError, OverflowError):
             duration = 0
-        tracks.append(Track(title, [a.strip() for a in artist.split(';') if a.strip()], get('album name', 'album'), max(0, duration), spotify_id(uri), get('isrc')))
+        genres = genre_tags(';'.join(get(key) for key in ('track genres', 'genre', 'genres', 'style', 'styles',
+                                                         'album genres', 'album genre', 'artist genres', 'artist genre', 'genre/style')))
+        tracks.append(Track(title, artists, get('album name', 'album'), max(0, duration), spotify_id(uri), get('isrc'),
+                            release_year=release_year(get('album release date', 'release date', 'release_date', 'year', 'release year', 'release_year')),
+                            genres=genres, bpm=tempo(get('bpm', 'tempo'))))
     if not tracks:
         raise ValueError('No music tracks found in this CSV.')
     return tracks, skipped
@@ -50,13 +55,21 @@ def parse_csv(data: bytes) -> tuple[list[Track], int]:
 def parse_spotify_items(items: list[dict]) -> tuple[list[Track], int]:
     tracks, skipped = [], 0
     for entry in items:
+        entry = entry or {}
         item = entry.get('item') or entry.get('track')
         if not item or item.get('type') != 'track' or item.get('is_local') or entry.get('is_local'):
             skipped += 1
             continue
-        artists = [a['name'] for a in item.get('artists', []) if a.get('name')]
+        credits = [a for a in item.get('artists') or [] if a and a.get('name')]
+        artists = [a['name'] for a in credits]
         if not artists or not item.get('name'):
             skipped += 1
             continue
-        tracks.append(Track(item['name'], artists, item.get('album', {}).get('name', ''), item.get('duration_ms', 0), item.get('id', ''), item.get('external_ids', {}).get('isrc', '')))
+        album = item.get('album') or {}
+        identities = item.get('external_ids') or {}
+        genres = genre_tags(item.get('genres')) or genre_tags(album.get('genres')) or genre_tags(credits[0].get('genres'))
+        tracks.append(Track(item['name'], artists, album.get('name') or '', item.get('duration_ms') or 0,
+                            item.get('id') or '', identities.get('isrc') or '',
+                            release_year=release_year(album.get('release_date')), genres=genres,
+                            bpm=tempo(item.get('tempo')), spotify_artist_id=credits[0].get('id') or ''))
     return tracks, skipped

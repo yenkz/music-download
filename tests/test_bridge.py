@@ -13,7 +13,7 @@ from app.db import Database, DEFAULT_SETTINGS
 from app.importers import parse_csv, parse_spotify_items
 from app.library import scan_library
 from app.matching import rank_candidates
-from app.models import Track
+from app.models import Track, TrackScope
 from app.service import QueueService
 from app.slskd import Slskd, SubmissionRejected, transfer_status
 from app.spotify import Spotify, SpotifyError
@@ -52,6 +52,13 @@ class ImportTests(unittest.TestCase):
         tracks,skipped=parse_csv(b'Track URI,ISRC,Track Name,Album Name,Artist Name(s),Duration (ms)\nspotify:track:1111111111111111111111,XXAAA2600001,Song,Album,Artist,180000\n')
         self.assertEqual(tracks[0].duration_ms,180000)
         self.assertEqual(skipped,0)
+
+    def test_csv_reads_release_year_genres_and_optional_tempo(self):
+        tracks, _ = parse_csv(b'Track Name,Artist Name(s),Album Release Date,Artist Genres,Style,Tempo\n'
+                              b'Song,Artist,2017-04-01,"Tech House, Dance",tech house,127.53\n'
+                              b'Other,Artist,,,,NaN\n')
+        self.assertEqual((tracks[0].release_year, tracks[0].genres, tracks[0].bpm), (2017, ['tech house', 'Dance'], 127.53))
+        self.assertEqual((tracks[1].release_year, tracks[1].genres, tracks[1].bpm), (None, [], None))
 
     def test_new_and_old_spotify_response(self):
         item = {'type':'track', 'id':'1'*22, 'name':'Song', 'artists':[{'name':'Artist'}], 'duration_ms':1000}
@@ -136,6 +143,26 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(self.db.get_track(track_id)['status'], 'pending' if track_id <= 4 else state)
         self.assertEqual(self.db.get_track(len(states)+1)['status'], 'ready')
 
+    def test_bulk_scope_uses_all_pages_and_treats_unknown_metadata_explicitly(self):
+        songs = [Track(f'Track {i}', ['Björk', 'Guest'], release_year=2018, genres=['Acid House'], bpm=126.5)
+                 for i in range(65)]
+        exclude = Track('Remix', ['Björk'], release_year=2020, genres=['House', 'Indie Rock'], bpm=126.5)
+        unknown = Track('No tempo', ['Björk'], release_year=2018, genres=['House'])
+        other = Track('Wrong artist', ['Björk Tribute'], release_year=2018, genres=['House'], bpm=126.5)
+        playlist = self.db.import_playlist('One', 'one', 'csv', [*songs, exclude, unknown, other])
+        self.db.import_playlist('Two', 'two', 'csv', [Track('Outside', ['Björk'], release_year=2018, genres=['House'], bpm=126.5)])
+        scope = TrackScope(playlist_id=playlist['playlist_id'], artist='BJoRK', genre='house', exclude_genre='pop, rock, metal',
+                           year_from=2018, year_to=2020, bpm_from=126.5, bpm_to=128)
+        result = self.db.library(scope=scope, limit=50)
+        self.assertEqual((result['total'], len(result['items'])), (65, 50))
+        self.assertEqual(result['missing_metadata']['bpm'], 1)
+        self.assertEqual(self.db.library(scope=scope.model_copy(update={'include_unknown': True}))['total'], 66)
+        batch = self.db.prepare_bulk(scope)
+        self.assertEqual(batch['total'], 65)
+        self.assertEqual(self.db.bulk_plan(batch['id'], 20, 60)['searching'], 65)
+        self.assertEqual(self.db.get_track(65)['status'], 'pending')
+        self.assertEqual(self.db.get_track(66)['status'], 'ready')
+
     def test_empty_selection_never_queues_library_or_resumes_queue(self):
         self.db.import_playlist('One', 'one', 'csv', [self.song])
         self.assertEqual(self.db.queue(retry=True, track_ids=[]), 0)
@@ -172,6 +199,11 @@ class MatchingTests(unittest.TestCase):
 
     def test_wrong_title_does_not_match(self):
         self.assertEqual(rank_candidates(track_dict(),responses(title='Another Example Songwriting'),DEFAULT_SETTINGS),[])
+
+    def test_similar_titles_need_review_but_track_numbers_can_match(self):
+        match = track_dict()
+        self.assertFalse(rank_candidates(match, responses(title='Example Song Part Two'), DEFAULT_SETTINGS)[0]['strong'])
+        self.assertTrue(rank_candidates(match, responses(title='01 - Example Artist - Example Song'), DEFAULT_SETTINGS)[0]['strong'])
 
 
 class IntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -320,6 +352,204 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(spotify.token_path.stat().st_mode & 0o777,0o600)
             with self.assertRaises(SpotifyError): await spotify.callback('code',state,state)
 
+    async def test_liked_songs_import_paginates_and_keeps_existing_tracks(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        spotify = app.state.spotify
+        _, url = spotify.start_auth()
+        self.assertIn('user-library-read', httpx.URL(url).params['scope'].split())
+        spotify.tokens = {'access_token': 'a', 'scope': 'playlist-read-private', 'expires_at': time.time()+3600}
+        artist_id = 'a'*22
+        first = {'id': self.song.spotify_id, 'type': 'track', 'name': self.song.title, 'duration_ms': 180000,
+                 'artists': [{'id': artist_id, 'name': self.song.artist}], 'album': {'release_date': '2021-03'}}
+        second = first | {'id': '2'*22, 'name': 'Second song'}
+        calls = []
+
+        def spotify_api(request):
+            calls.append(request.url.path)
+            if request.url.path == '/v1/me/tracks':
+                if request.url.params.get('offset'):
+                    return httpx.Response(200, json={'items': [{'track': second}, {'track': None}], 'next': None})
+                self.assertEqual(request.url.params['limit'], '50')
+                return httpx.Response(200, json={'items': [{'track': first}],
+                    'next': 'https://api.spotify.com/v1/me/tracks?limit=50&offset=50'})
+            if request.url.path == '/v1/artists/'+artist_id:
+                return httpx.Response(200, json={'id': artist_id, 'genres': ['Techno']})
+            if request.url.path == '/v1/audio-features':
+                return httpx.Response(200, json={'audio_features': [{'id': self.song.spotify_id, 'tempo': 129.75}, None]})
+            return httpx.Response(403)
+
+        db = app.state.db
+        db.import_playlist('Earlier CSV', 'one', 'csv', [self.song])
+        db.update(1, status='downloaded')
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(spotify_api)) as spotify_client:
+                spotify.client = spotify_client
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                             headers={'X-Local-Request': '1'}) as client:
+                    response = await client.post('/api/import/spotify/liked-songs')
+                    self.assertIn('reconnect', response.json()['detail'])
+                    spotify.tokens['scope'] += ' user-library-read'
+                    response = await client.post('/api/import/spotify/liked-songs')
+                    self.assertEqual(response.status_code, 200)
+                    imported = response.json()
+                    self.assertEqual((imported['name'], imported['new'], imported['duplicates'], imported['skipped']),
+                                     ('Liked Songs', 1, 1, 1))
+                    self.assertEqual(calls, ['/v1/me/tracks', '/v1/me/tracks', '/v1/artists', '/v1/artists/'+artist_id, '/v1/audio-features'])
+                    filtered = (await client.get('/api/tracks', params={'playlist_id': imported['playlist_id'],
+                        'genre': 'techno', 'year_from': 2021, 'bpm_from': 129.75})).json()
+                    self.assertEqual(filtered['total'], 1)
+                    self.assertEqual(filtered['items'][0]['status'], 'downloaded')
+                    self.assertEqual(filtered['missing_metadata']['bpm'], 1)
+                    bad_filter = await client.get('/api/tracks', params={'year_from': 2023, 'year_to': 2020})
+                    self.assertEqual(bad_filter.status_code, 422)
+                    repeated = (await client.post('/api/import/spotify/liked-songs')).json()
+                    self.assertEqual((repeated['playlist_id'], repeated['new']), (imported['playlist_id'], 0))
+
+    async def test_liked_songs_authorization_starts_import_automatically(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        saved = {'track': {'id': '1'*22, 'type': 'track', 'name': 'Saved Song',
+                           'artists': [{'name': 'Artist'}], 'album': {'release_date': '2020'}}}
+        metadata_started = asyncio.Event()
+        release_metadata = asyncio.Event()
+
+        async def spotify_api(request):
+            if request.url.path == '/api/token':
+                return httpx.Response(200, json={'access_token': 'fixture', 'refresh_token': 'refresh',
+                    'scope': 'user-library-read', 'expires_in': 3600})
+            if request.url.path == '/v1/me/tracks':
+                return httpx.Response(200, json={'total': 1, 'items': [saved], 'next': None})
+            if request.url.path == '/v1/audio-features':
+                metadata_started.set()
+                await release_metadata.wait()
+                return httpx.Response(200, json={'audio_features': [{'id': '1'*22, 'tempo': 132.25}]})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(spotify_api)) as spotify_client:
+            app.state.spotify.client = spotify_client
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                             headers={'X-Local-Request': '1'}) as client:
+                    auth = await client.post('/api/spotify/connect', json={'import_liked_songs': True})
+                    state = httpx.URL(auth.json()['url']).params['state']
+                    callback = await client.get('/api/spotify/callback', params={'code': 'fixture', 'state': state})
+                    self.assertEqual(callback.headers['location'], '/?spotify=liked')
+                    await asyncio.wait_for(metadata_started.wait(), timeout=2)
+                    status = (await client.get('/api/status')).json()['spotify']['liked_songs_import']
+                    self.assertEqual(status['phase'], 'enriching')
+                    self.assertEqual(status['result']['new'], 1)
+                    self.assertEqual(app.state.db.get_track(1)['title'], 'Saved Song')
+                    release_metadata.set()
+                    async with asyncio.timeout(2):
+                        while app.state.db.get_track(1)['bpm'] is None:
+                            await asyncio.sleep(.01)
+                    self.assertEqual(app.state.db.get_track(1)['bpm'], 132.25)
+
+    async def test_liked_songs_retries_a_bad_gateway_page_at_smaller_size(self):
+        calls = []
+
+        def handler(request):
+            offset = request.url.params.get('offset', '0')
+            limit = request.url.params['limit']
+            calls.append((offset, limit))
+            if offset == '1' and limit == '50':
+                return httpx.Response(502)
+            track = {'id': str(int(offset)+1)*22, 'type': 'track', 'name': 'Track '+offset, 'artists': [{'name': 'Artist'}]}
+            next_page = 'https://api.spotify.com/v1/me/tracks?offset=1&limit=50' if offset == '0' else None
+            return httpx.Response(200, json={'items': [{'track': track}], 'total': 2, 'next': next_page})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            spotify = Spotify(self.config, client)
+            spotify.tokens = {'access_token': 'fixture', 'scope': 'user-library-read', 'expires_at': time.time()+3600}
+            with patch('app.spotify.asyncio.sleep', new_callable=AsyncMock):
+                tracks, skipped = await spotify.read_liked_songs()
+        self.assertEqual(calls, [('0', '50')] + [('1', '50')]*4 + [('1', '25')])
+        self.assertEqual(([track.title for track in tracks], skipped), (['Track 0', 'Track 1'], 0))
+
+    async def test_metadata_csv_updates_only_tracks_in_the_requested_playlist(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db = app.state.db
+        liked = db.import_playlist('Liked Songs', 'spotify:liked-songs', 'spotify', [self.song])
+        db.import_playlist('Other playlist', 'other', 'csv', [Track('Other', ['Artist'], spotify_id='2'*22)])
+        csv = ('title,artist,spotify_id,genre,bpm\n'+f'Example Song,Example Artist,{"1"*22},House,128\n'
+               +f'Other,Artist,{"2"*22},Rock,120\n').encode()
+        transport = httpx.ASGITransport(app=app)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1') as client:
+                result = await client.post(f"/api/playlists/{liked['playlist_id']}/metadata",
+                    files={'file': ('metadata.csv', csv)}, headers={'X-Local-Request': '1'})
+        self.assertEqual(result.json(), {'updated': 1})
+        self.assertEqual((db.get_track(1)['genres'], db.get_track(1)['bpm']), (['House'], 128))
+        self.assertEqual(db.get_track(2)['genres'], [])
+        self.assertEqual(len(db.summary()['playlists']), 2)
+
+    async def test_confirmed_bulk_uses_one_fallback_after_known_failure(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db, service = app.state.db, app.state.service
+        liked = db.import_playlist('Liked Songs', 'spotify:liked-songs', 'spotify', [self.song,
+            Track('Uncertain Song', ['Example Artist'], duration_ms=180000),
+            Track('Missing Song', ['Example Artist'], duration_ms=180000)])
+        db.queue(liked['playlist_id'])
+        searching = db.claim_next()
+        db.set_settings({'auto_download': True, 'max_inflight': 1})
+        slskd = AsyncMock()
+        slskd.search.side_effect = [('search-1', responses('mp3', 320)+responses()),
+                                    ('search-2', responses(title='Uncertain Song', length=0)), ('search-3', [])]
+        service.slskd = slskd
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                         headers={'X-Local-Request': '1'}) as client:
+                batch = (await client.post('/api/bulk', json={'playlist_id': liked['playlist_id']})).json()
+                path = f"/api/bulk/{batch['id']}"
+                self.assertEqual(batch['total'], 3)
+                self.assertIsNone((await client.get(path)).json()['revision'])
+                await service.process(searching)
+                await service.process(db.claim_next())
+                await service.process(db.claim_next())
+                slskd.enqueue.assert_not_awaited()
+                preview = (await client.get(path)).json()
+                self.assertEqual((preview['ready'], preview['uncertain'], preview['missing']), (1, 1, 1))
+                track = preview['items'][0]
+                self.assertEqual((track['bulk_best']['format'], track['bulk_fallback']['format']), ('flac', 'mp3'))
+                wrong_revision = await client.post(path+'/confirm', json={'revision': '0'*64})
+                self.assertEqual(wrong_revision.status_code, 400)
+                confirmation = {'revision': preview['revision']}
+                self.assertEqual((await client.post(path+'/confirm', json=confirmation)).json(), {'queued': 1})
+                self.assertEqual((await client.post(path+'/confirm', json=confirmation)).json(), {'queued': 1})
+                self.assertEqual(db.get_track(2)['status'], 'review')
+                self.assertEqual(db.get_track(3)['status'], 'not_found')
+
+        approved = db.approval_next()
+        primary = service.begin_submission(approved, approved['selected'])
+        slskd.enqueue.side_effect = [httpx.ReadTimeout('lost response'), {'transfers': [{'state': 'Queued'}]}]
+        await service.send(primary)
+        slskd.downloads.return_value = []
+        slskd.batch.return_value = None
+        await service.sync()
+        self.assertEqual(db.get_track(1)['status'], 'submitting')
+        self.assertIsNone(db.approval_next())
+        for transfer in ({'state': 'Errored'}, {'state': 'Completed, TimedOut', 'nextAttemptAt': 'future'}):
+            slskd.downloads.return_value = [transfer | {'batchId': primary['batch_id']}]
+            await service.sync()
+            self.assertEqual(db.get_track(1)['status'], 'queued')
+        slskd.downloads.return_value = [{'batchId': primary['batch_id'], 'state': 'Completed, Rejected'}]
+        await service.sync()
+        service = QueueService(Database(db.path), slskd)
+        approved = db.approval_next()
+        self.assertIn('confirmed fallback', approved['bulk_warning'])
+        fallback = service.begin_submission(approved, approved['selected'])
+        self.assertNotEqual(fallback['batch_id'], primary['batch_id'])
+        service.apply_transfer(primary, {'state': 'Completed, Succeeded'})
+        await service.send(fallback)
+        self.assertEqual([call.args[0]['format'] for call in slskd.enqueue.await_args_list], ['flac', 'mp3'])
+        slskd.downloads.return_value = [{'batchId': fallback['batch_id'], 'state': 'Completed, Rejected'}]
+        await service.sync()
+        self.assertEqual(db.get_track(1)['status'], 'failed')
+        self.assertIsNone(db.approval_next())
+
     async def test_local_api_import_security_and_preferences(self):
         from app.main import create_app
         app=create_app(self.config,start_worker=False)
@@ -336,6 +566,22 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status['total'],1)
                 self.assertEqual(status['settings']['min_bitrate'],320)
                 self.assertNotIn(self.config.slskd_api_key,json.dumps(status))
+
+    async def test_library_shell_versions_assets_and_find_accepts_ready_tracks(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        app.state.db.import_playlist('Test', 'test', 'csv', [self.song])
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                         headers={'X-Local-Request': '1'}) as client:
+                shell = await client.get('/')
+                self.assertEqual(shell.headers['cache-control'], 'no-cache')
+                self.assertRegex(shell.text, r'/static/app\.js\?v=[a-f0-9]{12}')
+                self.assertRegex(shell.text, r'/static/style\.css\?v=[a-f0-9]{12}')
+                result = await client.post('/api/tracks/1/retry')
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(app.state.db.get_track(1)['status'], 'pending')
+                self.assertEqual((await client.post('/api/tracks/1/retry')).status_code, 400)
 
     async def test_selection_api_and_selected_downloads_respect_queue_capacity(self):
         from app.main import create_app

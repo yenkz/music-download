@@ -10,6 +10,10 @@ class SlskdError(Exception):
 class SubmissionRejected(SlskdError):
     """The server rejected the request before creating any download batch."""
 
+    def __init__(self, message, *, allow_fallback=True):
+        super().__init__(message)
+        self.allow_fallback = allow_fallback
+
 
 class Slskd:
     def __init__(self, config, client):
@@ -73,12 +77,14 @@ class Slskd:
                 # Same UUID means the prior attempt reached slskd. Never create a second batch.
                 return await self.batch(batch_id)
             if response.status_code in (400, 401, 403, 404, 429):
-                raise SubmissionRejected(f'slskd rejected the download (HTTP {response.status_code}). Check peer availability, login, and API credentials, then retry.')
+                raise SubmissionRejected(f'slskd rejected the download (HTTP {response.status_code}). Check slskd and its API credentials, then retry.',
+                                         allow_fallback=False)
             if response.status_code not in (200, 201, 207):
                 raise SlskdError(f'slskd enqueue returned HTTP {response.status_code}. Submission is held for reconciliation.')
             data = response.json()
             if data.get('failures'):
-                return {'transfers': [], 'failure': '; '.join(f.get('message', 'Enqueue failed') for f in data['failures'])}
+                batch = data.get('batch') or {'transfers': []}
+                return batch | {'failure': '; '.join(f.get('message', 'Enqueue failed') for f in data['failures'])}
             return data['batch']
 
     async def batch(self, identity):
@@ -99,14 +105,19 @@ def transfer_status(transfer):
     if isinstance(state, int):
         if state & 32:
             return 'downloaded'
-        failed = bool(state & (64 | 128 | 256 | 512 | 1024))
+        failed = bool(state & 16 and state & (64 | 128 | 256 | 512 | 1024))
         in_progress = bool(state & (4 | 8))
     else:
         state = state.casefold()
         if 'succeeded' in state:
             return 'downloaded'
-        failed = any(s in state for s in ('cancelled', 'timedout', 'errored', 'rejected', 'aborted'))
+        failed = 'completed' in state and any(s in state for s in ('cancelled', 'canceled', 'timedout', 'errored', 'rejected', 'aborted'))
         in_progress = any(s in state for s in ('inprogress', 'initializing'))
     if failed and not transfer.get('nextAttemptAt'):
         return 'failed'
     return 'downloading' if in_progress else 'queued'
+
+
+def transfer_cancelled(transfer):
+    state = transfer.get('state', '')
+    return bool(state & 64) if isinstance(state, int) else 'canceled' in state.casefold() or 'cancelled' in state.casefold()
