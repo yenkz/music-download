@@ -1,0 +1,27 @@
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+
+@dataclass
+class Config:
+    data_dir: Path
+    music_dirs: list[Path]
+    slskd_url: str
+    slskd_api_key: str
+    spotify_client_id: str
+    spotify_redirect_uri: str
+
+    @classmethod
+    def from_env(cls):
+        load_dotenv()
+        return cls(
+            Path(os.getenv('APP_DATA_DIR', './data/app')),
+            [Path(p).expanduser() for p in os.getenv('MUSIC_DIRS', './downloads').split(';') if p],
+            os.getenv('SLSKD_URL', 'http://127.0.0.1:5030').rstrip('/'),
+            os.getenv('SLSKD_API_KEY', ''),
+            os.getenv('SPOTIFY_CLIENT_ID', ''),
+            os.getenv('SPOTIFY_REDIRECT_URI', 'http://127.0.0.1:8765/api/spotify/callback'),
+        )

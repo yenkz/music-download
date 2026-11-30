@@ -1,0 +1,65 @@
+services:
+  bridge:
+    build: .
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      APP_DATA_DIR: /data
+      MUSIC_DIRS: /music/downloads;/music/library
+      SLSKD_URL: http://slskd:5030
+      SLSKD_API_KEY: ${SLSKD_API_KEY}
+      SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
+      SPOTIFY_REDIRECT_URI: http://127.0.0.1:8765/api/spotify/callback
+    volumes:
+      - ./data/app:/data
+      - ${DOWNLOADS_DIR:-./downloads}:/music/downloads:ro
+      - ${LIBRARY_DIR:-./shared}:/music/library:ro
+    depends_on:
+      - slskd
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
+  slskd:
+    image: slskd/slskd:0.26.0
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5030:5030"
+      # Soulseek peer connections; the web UIs above remain local to this machine.
+      - "${SOULSEEK_PORT:-50300}:50300/tcp"
+    environment:
+      SLSKD_SLSK_USERNAME: ${SOULSEEK_USERNAME:-}
+      SLSKD_SLSK_PASSWORD: ${SOULSEEK_PASSWORD:-}
+      SLSKD_API_KEY: ${SLSKD_API_KEY}
+      SLSKD_USERNAME: ${SLSKD_WEB_USERNAME:-bridge}
+      SLSKD_PASSWORD: ${SLSKD_WEB_PASSWORD}
+      SLSKD_DOWNLOAD_SLOTS: ${DOWNLOAD_SLOTS:-20}
+      SLSKD_DOWNLOAD_SPEED_LIMIT: ${DOWNLOAD_SPEED_LIMIT:-100000}
+      SLSKD_UPLOAD_SLOTS: 5
+      SLSKD_UPLOAD_SPEED_LIMIT: 1000
+      SLSKD_DOWNLOADS_DIR: /downloads
+      SLSKD_INCOMPLETE_DIR: /incomplete
+      SLSKD_SHARED_DIR: /shared
+      SLSKD_REMOTE_CONFIGURATION: "false"
+      SLSKD_REMOTE_FILE_MANAGEMENT: "false"
+      SLSKD_NO_HTTPS: "true"
+      SLSKD_NO_VERSION_CHECK: "true"
+    volumes:
+      - ./data/slskd:/app
+      - ${DOWNLOADS_DIR:-./downloads}:/downloads
+      - ./incomplete:/incomplete
+      # Only this explicitly selected folder is shared to Soulseek peers.
+      - ${LIBRARY_DIR:-./shared}:/shared:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]

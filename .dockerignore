@@ -1,0 +1,13 @@
+.env
+.venv
+.git
+__pycache__
+**/__pycache__
+*.csv
+*.ipynb
+data
+downloads
+incomplete
+shared
+tests
+*.log

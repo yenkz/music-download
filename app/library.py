@@ -1,0 +1,65 @@
+import os
+from pathlib import Path
+
+from mutagen import File
+
+from .models import Track
+
+
+AUDIO_EXTENSIONS = {'.flac', '.mp3', '.m4a', '.ogg', '.opus', '.wav', '.aiff', '.aif'}
+
+
+def scan_library(db, roots):
+    indexed, untagged, errors = 0, 0, 0
+    paths, warnings = set(), []
+    with db.connect() as conn:
+        existing = {r['path']: r['mtime'] for r in conn.execute('SELECT path,mtime FROM local_files')}
+    for root in roots:
+        if not root.is_dir():
+            warnings.append(f'Music folder unavailable: {root}')
+            continue
+        def walk_error(_error):
+            nonlocal errors
+            errors += 1
+        for parent, _, names in os.walk(root, onerror=walk_error, followlinks=False):
+            for name in names:
+                path = Path(parent) / name
+                if path.suffix.casefold() not in AUDIO_EXTENSIONS or path.is_symlink():
+                    continue
+                absolute = str(path.resolve())
+                paths.add(absolute)
+                try:
+                    mtime = path.stat().st_mtime
+                    if existing.get(absolute) == mtime:
+                        indexed += 1
+                        continue
+                    audio = File(path, easy=True)
+                    title = (audio.get('title') or [''])[0] if audio else ''
+                    artists = audio.get('artist') or [] if audio else []
+                    if not title or not artists:
+                        with db.connect() as conn:
+                            conn.execute('DELETE FROM local_files WHERE path=?', (absolute,))
+                        untagged += 1
+                        continue
+                    track = Track(title, [a.strip() for part in artists for a in part.split(';') if a.strip()],
+                        duration_ms=int(audio.info.length * 1000), isrc=(audio.get('isrc') or [''])[0].upper())
+                    with db.connect() as conn:
+                        conn.execute('INSERT OR REPLACE INTO local_files VALUES (?,?,?,?,?)',
+                            (absolute, track.metadata_key, track.isrc, track.duration_ms, mtime))
+                    indexed += 1
+                except Exception:
+                    errors += 1
+    matched = 0
+    with db.connect() as conn:
+        # Only discard entries whose files actually disappeared, even if a mounted folder is unavailable.
+        for row in conn.execute('SELECT path FROM local_files').fetchall():
+            if row['path'] not in paths and not Path(row['path']).is_file():
+                conn.execute('DELETE FROM local_files WHERE path=?', (row['path'],))
+        rows = conn.execute("SELECT * FROM tracks WHERE status IN ('ready','pending','review','not_found','failed')").fetchall()
+        for row in rows:
+            item = db.decode(row)
+            track = Track(item['title'], item['artists'], item['album'], item['duration_ms'], item['spotify_id'], item['isrc'])
+            local = db.local_match(conn, track)
+            if local:
+                matched += conn.execute("UPDATE tracks SET status='downloaded',local_path=?,progress=100,error=NULL WHERE id=? AND status IN ('ready','pending','review','not_found','failed')", (local, item['id'])).rowcount
+    return {'indexed': indexed, 'untagged': untagged, 'errors': errors, 'matched': matched, 'warnings': warnings}

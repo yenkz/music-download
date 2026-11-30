@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#182322"><title>Playlist Bridge</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23182322'/%3E%3Cpath d='M12 27V13h16v14M12 20h16' stroke='%23cce889' stroke-width='4' fill='none'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css"><script src="/static/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/"><span class="brand-icon">≋</span><span>Playlist<br><b>Bridge</b></span></a>
+    <div class="local-label"><span class="dot"></span> LOCAL WORKSPACE</div>
+    <button class="nav-item active" id="all-tracks"><span>♫</span> Your library <span id="library-count" class="nav-count">0</span></button>
+    <div class="sidebar-heading">PLAYLISTS <span id="playlist-count">0</span></div>
+    <div id="playlists" class="playlist-nav"><p class="sidebar-empty">Your imported playlists<br>will live here.</p></div>
+    <div class="sidebar-footer">
+      <button id="scan-library" class="nav-item"><span>⌕</span> Scan local music</button>
+      <button id="open-settings" class="nav-item"><span>⚙</span> Preferences</button>
+      <div class="connection"><span class="dot" id="slskd-dot"></span><span id="slskd-state">Checking slskd…</span><a href="http://127.0.0.1:5030" target="_blank" rel="noreferrer" aria-label="Open slskd">↗</a></div>
+    </div>
+  </aside>
+  <main>
+    <header><div><div class="eyebrow">SPOTIFY → SOULSEEK → YOUR MUSIC</div><h1>Your playlists. <em>Your collection.</em></h1><p class="subtitle">Bring your playlists together. Find the music. Download it once.</p></div><span class="workspace-pill"><span class="dot"></span> On this machine</span></header>
+    <div id="toast" role="status" aria-live="polite" hidden></div>
+    <section class="stats" aria-label="Library overview">
+      <div><span>Unique tracks</span><strong id="stat-total">0</strong><small>Across your playlists</small></div>
+      <div><span>In your collection</span><strong id="stat-downloaded">0</strong><small>Downloaded or found locally</small></div>
+      <div><span>In the queue</span><strong id="stat-queued">0</strong><small>Searching and transferring</small></div>
+      <div><span>Duplicates avoided</span><strong id="stat-duplicates">0</strong><small>Shared between playlists</small></div>
+    </section>
+    <section class="imports" aria-label="Import playlists">
+      <article class="import-card"><div class="card-title"><span class="source-icon spotify-icon">◉</span><div><h2>Import from Spotify</h2><p>Your playlists, with one connection.</p></div><button id="spotify-connect" class="button compact">Connect</button></div>
+        <form id="spotify-form"><label class="sr-only" for="spotify-url">Spotify playlist URL</label><input id="spotify-url" placeholder="Paste a Spotify playlist link…" required><button class="button primary" type="submit">Import <span>↗</span></button></form>
+        <div class="import-foot"><button id="spotify-browse" class="text-button">Browse my playlists</button><span id="spotify-state">Login required</span></div>
+      </article>
+      <article class="import-card"><div class="card-title"><span class="source-icon csv-icon">↥</span><div><h2>Import playlist CSVs</h2><p>A reliable fallback. No API access needed.</p></div></div>
+        <label class="drop-zone" id="drop-zone" for="csv-files"><span>＋</span><div><b>Choose CSV files</b> or drop them here<small>Exportify format · multiple playlists welcome</small></div></label><input id="csv-files" type="file" accept=".csv,text/csv" multiple class="sr-only">
+        <div class="import-foot"><a href="https://exportify.net/" target="_blank" rel="noreferrer">Open Exportify ↗</a><span>Spotify IDs + ISRC supported</span></div>
+      </article>
+    </section>
+    <section class="library-section">
+      <div class="library-heading"><div><h2 id="view-title">Your library</h2><p id="view-description">One track library, shared by every playlist.</p></div><div class="queue-actions"><button id="pause-queue" class="button">Pause queue</button><button id="queue-all" class="button primary">Find missing tracks <span>→</span></button></div></div>
+      <div class="toolbar"><div class="filters" role="group" aria-label="Filter tracks"><button class="filter active" data-status="">All tracks</button><button class="filter" data-status="review">Review matches <span id="review-count">0</span></button><button class="filter" data-status="downloaded">Collected</button><button class="filter" data-status="not_found">Not found</button><button class="filter" data-status="failed">Failed</button></div><label class="search"><span>⌕</span><input id="search" type="search" placeholder="Find a track or artist…" aria-label="Search library"></label></div>
+      <div id="queue-note" class="queue-note">Automatic downloading is off. Open Review matches to choose a file, or enable Download strong matches automatically in Preferences.</div>
+      <div class="selection-toolbar"><div><strong id="selection-count" role="status" aria-live="polite">0 tracks selected</strong><small>Selection stays across pages and filters.</small></div><div class="selection-actions"><button id="select-artists" class="button compact">Select artists</button><button id="clear-selection" class="text-button" disabled>Clear selection</button><button id="find-selected" class="button compact" disabled>Find selected</button><button id="review-selected" class="button primary compact" disabled>Review selected</button></div></div>
+      <div class="table-wrap"><table><thead><tr><th class="selection-col"><input id="select-page" type="checkbox" aria-label="Select all tracks on this page"></th><th class="number-col">#</th><th>TRACK / ARTIST</th><th class="album-col">ALBUM</th><th>LENGTH</th><th>STATUS</th><th class="action-col"></th></tr></thead><tbody id="tracks"></tbody></table></div>
+      <div id="empty-state" class="empty-state"><div class="record"><span></span></div><h3>A collection starts with a playlist.</h3><p>Connect Spotify or drop an Exportify CSV above.<br>Tracks shared across playlists will be kept together.</p></div>
+      <div class="table-footer"><span id="table-count">0 tracks</span><div><button id="retry-all" class="text-button">Retry missing / failed</button><button id="previous" class="button compact">←</button><button id="next" class="button compact">→</button></div></div>
+    </section>
+    <footer>Playlist metadata comes from Spotify or your CSVs. Transfers run through slskd. <span>Download only music you’re authorized to obtain.</span></footer>
+  </main>
+  <dialog id="settings-dialog" class="dialog settings-dialog"><div class="dialog-heading"><div><div class="eyebrow">MAKE IT YOURS</div><h2>Download preferences</h2></div><button class="close-dialog icon-button" aria-label="Close">×</button></div>
+    <form id="settings-form"><label>Preferred format<select name="quality"><option value="flac_mp3">FLAC first, then MP3</option><option value="mp3">MP3 only</option><option value="any">Any supported audio format</option></select></label>
+      <div class="form-grid"><label>Minimum MP3 bitrate<select name="min_bitrate"><option value="320">320 kbps</option><option value="256">256 kbps</option><option value="192">192 kbps</option><option value="0">Any bitrate</option></select></label><label>Duration tolerance (seconds)<input name="duration_tolerance" type="number" min="1" max="30" required></label></div>
+      <div class="form-grid"><label>Search time (seconds)<input name="search_seconds" type="number" min="5" max="60" required></label><label>Parallel searches<select name="search_workers"><option value="1">1</option><option value="2">2</option></select></label></div>
+      <label>Maximum queued / active transfers<input name="max_inflight" type="number" min="1" max="200" required><small>slskd has a separate limit of 20 simultaneous downloads by default.</small></label>
+      <label class="switch-label"><input name="auto_download" type="checkbox"><span><b>Download strong matches automatically</b><small>Requires title, primary artist, version, and duration matches. Other results stay in review.</small></span></label>
+      <div class="settings-info"><b>Spotify setup</b><p>Set your Client ID in <code>.env</code> and register this redirect URI in the Spotify developer dashboard:</p><code id="redirect-uri"></code><p>PKCE login uses no client secret.</p><b>Local music folders</b><p id="music-dirs"></p></div>
+      <div class="dialog-actions"><button id="spotify-disconnect" class="text-button" type="button">Disconnect Spotify</button><button class="button primary" type="submit">Save preferences</button></div>
+    </form></dialog>
+  <dialog id="matches-dialog" class="dialog matches-dialog"><div class="dialog-heading"><div><div class="eyebrow">CHOOSE YOUR FILE</div><h2 id="match-title">Review matches</h2><p id="match-artist"></p></div><button class="close-dialog icon-button" aria-label="Close">×</button></div><p class="match-hint">Filenames and duration help identify a match; audio content is not verified.</p><div id="matches"></div></dialog>
+  <dialog id="artists-dialog" class="dialog" aria-labelledby="artists-title"><div class="dialog-heading"><div><div class="eyebrow">BUILD YOUR SELECTION</div><h2 id="artists-title">Select artists</h2></div><button class="close-dialog icon-button" aria-label="Close">×</button></div><p id="artists-scope" class="match-hint"></p><input id="artist-search" type="search" placeholder="Find artists…" aria-label="Search artists"><div id="artist-list" class="artist-list"></div><div class="dialog-actions"><span id="artist-selection-count">0 artists selected</span><button id="add-artists" class="button primary" disabled>Add tracks to selection</button></div></dialog>
+  <dialog id="batch-review-dialog" class="dialog matches-dialog" aria-labelledby="batch-review-title"><div class="dialog-heading"><div><div class="eyebrow">CHOOSE YOUR FILES</div><h2 id="batch-review-title">Review selected tracks</h2><p id="batch-review-summary"></p></div><button class="close-dialog icon-button" aria-label="Close">×</button></div><p class="match-hint">Choose one file per track, then download your chosen files together.</p><div id="batch-matches"></div><div class="dialog-actions batch-review-actions"><span id="batch-chosen-count" role="status" aria-live="polite">0 files chosen</span><button id="download-selected" class="button primary" disabled>Download chosen files</button></div></dialog>
+  <dialog id="browse-dialog" class="dialog"><div class="dialog-heading"><h2>Your Spotify playlists</h2><button class="close-dialog icon-button" aria-label="Close">×</button></div><div id="spotify-playlists"></div></dialog>
+</body></html>
