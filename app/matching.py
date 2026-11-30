@@ -25,6 +25,7 @@ def rank_candidates(track: dict, responses: list[dict], settings: dict) -> list[
     title = normalize(track['title'])
     artist = normalize(track['artists'][0])
     expected_versions = set(title.split()) & VERSIONS
+    quality = settings['quality']
     candidates, seen = [], set()
     for peer in responses:
         username = peer.get('username', '')
@@ -32,30 +33,29 @@ def rank_candidates(track: dict, responses: list[dict], settings: dict) -> list[
             continue
         for file in peer.get('files', []):
             filename = file.get('filename', '')
-            extension = PureWindowsPath(filename).suffix.casefold().lstrip('.')
-            if file.get('isLocked') or extension not in {'flac', 'mp3', 'm4a', 'ogg', 'opus', 'wav', 'aiff'}:
+            if file.get('isLocked') or not file.get('size') or (username, filename) in seen:
                 continue
-            if not file.get('size') or (username, filename) in seen:
+            path = PureWindowsPath(filename)
+            extension = path.suffix.casefold().lstrip('.')
+            if extension not in {'flac', 'mp3', 'm4a', 'ogg', 'opus', 'wav', 'aiff'}:
                 continue
             bitrate = file.get('bitRate') or 0
-            quality = settings['quality']
             if quality == 'flac_mp3' and (extension not in {'flac', 'mp3'} or (extension == 'mp3' and bitrate < settings['min_bitrate'])):
                 continue
             if quality == 'mp3' and (extension != 'mp3' or bitrate < settings['min_bitrate']):
                 continue
             # The artist may be in a parent directory; the title must be in the filename.
-            stem = PureWindowsPath(filename).stem
+            stem = path.stem
             basename = normalize(stem)
-            path = normalize(filename)
-            title_match, artist_match = contains_phrase(title, basename), contains_phrase(artist, path)
-            if not title_match:
+            if not contains_phrase(title, basename):
                 continue
-            # Preserve versions, including a named remix whose filename lacks the word remix.
-            versions_match = (set(basename.split()) & VERSIONS) == expected_versions
             length = file.get('length') or 0
             delta = abs(length - track['duration_ms'] / 1000) if length and track['duration_ms'] else None
             if delta is not None and delta > settings['duration_tolerance']:
                 continue
+            artist_match = contains_phrase(artist, normalize(filename))
+            # Preserve versions, including a named remix whose filename lacks the word remix.
+            versions_match = (set(basename.split()) & VERSIONS) == expected_versions
             strong = artist_match and versions_match and delta is not None and exact_file_title(stem, title, artist)
             score = 65 + (20 if artist_match else 0) + (10 if delta is not None else 0) + (5 if versions_match else -20)
             candidates.append({'username': username, 'filename': filename, 'size': file['size'],

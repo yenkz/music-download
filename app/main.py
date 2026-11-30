@@ -278,16 +278,20 @@ def create_app(config=None, start_worker=True):
     @app.put('/api/settings')
     async def settings(body: SettingsInput):
         db.set_settings(body.model_dump())
+        service.wake()
         return db.settings()
 
     @app.post('/api/queue')
     async def queue(body: QueueInput):
         count = await asyncio.to_thread(db.queue, retry=body.retry, track_ids=body.track_ids, scope=body, review_only=body.review_only)
+        service.wake()
         return {'queued': count}
 
     @app.post('/api/bulk')
     async def prepare_bulk(body: BulkInput):
-        return await asyncio.to_thread(db.prepare_bulk, body, body.track_ids)
+        batch = await asyncio.to_thread(db.prepare_bulk, body, body.track_ids)
+        service.wake()
+        return batch
 
     @app.post('/api/bulk/count')
     async def count_bulk(body: BulkInput):
@@ -300,6 +304,7 @@ def create_app(config=None, start_worker=True):
     @app.post('/api/bulk/{batch_id}/confirm')
     async def confirm_bulk(batch_id: PositiveInt, body: BulkConfirmation):
         queued = await asyncio.to_thread(db.confirm_bulk, batch_id, body.revision, approve_remaining=body.approve_remaining)
+        service.wake()
         return {'queued': queued}
 
     @app.post('/api/bulk/{batch_id}/cancel')
@@ -315,6 +320,7 @@ def create_app(config=None, start_worker=True):
     @app.post('/api/queue/resume')
     async def resume():
         db.set_settings({'queue_running': True})
+        service.wake()
         return {'ok': True}
 
     @app.post('/api/tracks/{track_id}/download')
@@ -327,6 +333,7 @@ def create_app(config=None, start_worker=True):
             raise ValueError('This track is already searching, queued, or collected.')
         db.update(track_id, error=None, batch_id=None, selected=None, progress=0, bulk_best=None, bulk_fallback=None, bulk_warning=None)
         db.set_settings({'queue_running': True})
+        service.wake()
         return {'ok': True}
 
     @app.post('/api/tracks/{track_id}/skip')
@@ -348,6 +355,7 @@ def create_app(config=None, start_worker=True):
             finally:
                 if was_running:
                     db.set_settings({'queue_running': True})
+                    service.wake()
 
     app.mount('/static', StaticFiles(directory=STATIC), name='static')
     return app

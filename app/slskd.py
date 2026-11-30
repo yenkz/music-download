@@ -3,6 +3,10 @@ import time
 from urllib.parse import quote
 
 
+DOWNLOAD_REQUEST_LIMIT = 2
+REMOTE_ENQUEUE_TIMEOUT = 'Download failed to enqueue remotely after hard time limit'
+
+
 class SlskdError(Exception):
     pass
 
@@ -19,6 +23,7 @@ class Slskd:
     def __init__(self, config, client):
         self.config, self.client = config, client
         self.search_lock = asyncio.Lock()
+        self.download_requests = asyncio.Semaphore(DOWNLOAD_REQUEST_LIMIT)
 
     async def request(self, method, path, **kwargs):
         if not self.config.slskd_api_key:
@@ -37,7 +42,7 @@ class Slskd:
         # Serialize search creation to respect slskd's API limiter; two searches can collect responses concurrently.
         async with self.search_lock:
             for attempt in range(4):
-                # slskd 0.26.0 uses milliseconds despite its API documentation saying seconds.
+                # slskd 0.26 uses milliseconds for searchTimeout.
                 response = await self.request('POST', 'searches', json={'searchText': text, 'searchTimeout': seconds * 1000,
                     'fileLimit': 10000, 'responseLimit': 100, 'filterResponses': True}, timeout=30)
                 if response.status_code == 429 and attempt < 3:
@@ -65,11 +70,12 @@ class Slskd:
             except Exception:
                 pass
 
-    async def enqueue(self, candidate, batch_id):
+    async def enqueue(self, candidates, batch_id):
+        body = {'id': batch_id, 'username': candidates[0]['username'],
+                'files': [{'filename': candidate['filename'], 'size': candidate['size']} for candidate in candidates]}
         for attempt in range(4):
-            response = await self.request('POST', 'transfers/downloads/batches', json={
-                'id': batch_id, 'username': candidate['username'],
-                'files': [{'filename': candidate['filename'], 'size': candidate['size']}]}, timeout=60)
+            async with self.download_requests:
+                response = await self.request('POST', 'transfers/downloads/batches', json=body, timeout=60)
             if response.status_code == 429 and attempt < 3:
                 await asyncio.sleep(2 ** attempt)
                 continue
@@ -82,13 +88,10 @@ class Slskd:
             if response.status_code not in (200, 201, 207):
                 raise SlskdError(f'slskd enqueue returned HTTP {response.status_code}. Submission is held for reconciliation.')
             data = response.json()
-            if data.get('failures'):
-                batch = data.get('batch') or {'transfers': []}
-                return batch | {'failure': '; '.join(f.get('message', 'Enqueue failed') for f in data['failures'])}
-            return data['batch']
+            return (data.get('batch') or {}) | {'failures': data.get('failures') or []}
 
     async def batch(self, identity):
-        response = await self.request('GET', 'transfers/downloads/batches/'+quote(identity, safe=''))
+        response = await self.request('GET', 'transfers/downloads/batches/'+quote(identity, safe=''), timeout=10)
         if response.status_code == 404:
             return None
         response.raise_for_status()

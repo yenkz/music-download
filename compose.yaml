@@ -43,7 +43,7 @@ services:
     cap_drop: [ALL]
 
   slskd:
-    image: slskd/slskd:0.26.0
+    image: slskd/slskd:0.26.2
     # Command-line paths take precedence over host paths in slskd.yml.
     command: ["./slskd", "--downloads", "/downloads", "--incomplete", "/incomplete", "--shared", "/shared"]
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"

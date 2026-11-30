@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .models import Track, TrackScope, genre_tags, normalize
+from .slskd import REMOTE_ENQUEUE_TIMEOUT
 
 
 DEFAULT_SETTINGS = {'quality': 'flac_mp3', 'min_bitrate': 320, 'duration_tolerance': 5,
@@ -13,7 +14,6 @@ DEFAULT_SETTINGS = {'quality': 'flac_mp3', 'min_bitrate': 320, 'duration_toleran
                     'auto_download': False, 'queue_running': False}
 ACTIVE_TRANSFERS = "('submitting','queued','downloading')"
 NO_FALLBACK_WARNING = 'No strong fallback was found.'
-REMOTE_ENQUEUE_TIMEOUT = '%Download failed to enqueue remotely after hard time limit%'
 BULK_ATTENTION = '''(error IS NOT NULL OR bulk_warning IS NOT NULL OR status IN ('not_found','failed','skipped')
     OR (status='review' AND (bulk_best IS NULL OR bulk_fallback IS NULL)))'''
 
@@ -320,11 +320,10 @@ class Database:
                 WHERE id=? AND status IN (''' + ','.join('?' for _ in from_statuses) + ')',
                 (to_status, time.time(), to_status, track_id, *from_statuses)).rowcount == 1
 
-    def claim_next(self, *, review_only=False):
+    def claim_next(self):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute("SELECT * FROM tracks WHERE status='pending' AND (?=0 OR review_only=1) ORDER BY id LIMIT 1",
-                (review_only,)).fetchone()
+            row = db.execute("SELECT * FROM tracks WHERE status='pending' ORDER BY id LIMIT 1").fetchone()
             if row:
                 db.execute("UPDATE tracks SET status='searching',error=NULL,updated_at=? WHERE id=?", (time.time(), row['id']))
             return self.decode(row)
@@ -341,17 +340,20 @@ class Database:
                 FROM tracks t LEFT JOIN bulk_batches b ON b.id=t.bulk_batch_id WHERE t.id=? AND t.status='searching' ''',
                 (track_id,)).fetchone()
             if track is None:
-                return False
-            approved = bool(best and track['bulk_search'] and track['approve_remaining'])
+                return
+            bulk_approved = bool(best and track['bulk_search'] and track['approve_remaining'])
+            auto_approved = bool(best and status == 'review' and not track['review_only'] and
+                db.execute("SELECT COUNT(*) FROM settings WHERE key IN ('auto_download','queue_running') AND value='true'").fetchone()[0] == 2)
+            approved = bulk_approved or auto_approved
+            individual = auto_approved and not bulk_approved
             best_json = json.dumps(best) if best else None
             db.execute('''UPDATE tracks SET status=?, candidates=?, search_id=?, error=?, bulk_search=0,
                 bulk_best=?, bulk_fallback=?, selected=?, bulk_warning=?, updated_at=? WHERE id=?''',
-                ('approved' if approved else status, json.dumps(candidates), search_id, error, best_json,
-                 json.dumps(fallback) if fallback else None, best_json if approved else None,
-                 NO_FALLBACK_WARNING if approved and not fallback else None, time.time(), track_id))
-            if approved:
+                ('approved' if approved else status, json.dumps(candidates), search_id, error, None if individual else best_json,
+                 json.dumps(fallback) if fallback and not individual else None, best_json if approved else None,
+                 NO_FALLBACK_WARNING if bulk_approved and not fallback else None, time.time(), track_id))
+            if bulk_approved:
                 db.execute('UPDATE bulk_batches SET confirmed_count=confirmed_count+1 WHERE id=?', (track['bulk_batch_id'],))
-            return status == 'review' and bool(best) and not track['review_only'] and not approved
 
     def queue(self, playlist_id=None, retry=False, track_ids=None, *, scope=None, review_only=False):
         statuses = ('ready', 'not_found', 'failed') if retry else ('ready',)
@@ -407,8 +409,8 @@ class Database:
 
     def timed_out_transfers(self):
         with self.connect() as db:
-            return db.execute("""SELECT id, batch_id, error FROM tracks
-                WHERE status='failed' AND batch_id IS NOT NULL AND error LIKE ?""", (REMOTE_ENQUEUE_TIMEOUT,)).fetchall()
+            return [self.decode(row) for row in db.execute("""SELECT id, batch_id, selected, error FROM tracks
+                WHERE status='failed' AND batch_id IS NOT NULL AND error LIKE ?""", (f'%{REMOTE_ENQUEUE_TIMEOUT}%',))]
 
     def recover_timed_out_transfer(self, track, status, progress):
         with self.connect() as db:
@@ -417,23 +419,42 @@ class Database:
                 WHERE id=? AND batch_id=? AND status='failed' AND error=?""",
                 (status, progress, time.time(), status, track['id'], track['batch_id'], track['error']))
 
-    def approval_next(self):
+    def approval_group(self, limit, busy_peers, occupied_peers=()):
         with self.connect() as db:
-            return self.decode(db.execute("SELECT * FROM tracks WHERE status='approved' ORDER BY id LIMIT 1").fetchone())
+            rows = db.execute("""SELECT * FROM tracks WHERE status='approved'
+                AND json_extract(selected,'$.username') = (
+                    SELECT json_extract(selected,'$.username') FROM tracks WHERE status='approved'
+                    AND json_extract(selected,'$.username') NOT IN (SELECT value FROM json_each(?))
+                    ORDER BY json_extract(selected,'$.username') IN (SELECT value FROM json_each(?)),
+                        COALESCE(json_extract(selected,'$.free_slot'), 0) DESC, id LIMIT 1
+                ) ORDER BY id LIMIT ?""", (json.dumps(list(busy_peers)), json.dumps(list(occupied_peers)), limit))
+            tracks, filenames = [], set()
+            for row in rows:
+                track = self.decode(row)
+                filename = track['selected']['filename']
+                if filename not in filenames:
+                    tracks.append(track)
+                    filenames.add(filename)
+            return tracks
 
-    def start_submission(self, track, candidate, batch_id, limit, *, automatic=False):
+    def start_submissions(self, selections, batch_id, limit):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            if db.execute(f'SELECT COUNT(*) FROM tracks WHERE status IN {ACTIVE_TRANSFERS}').fetchone()[0] >= limit:
+            active = db.execute(f'SELECT COUNT(*) FROM tracks WHERE status IN {ACTIVE_TRANSFERS}').fetchone()[0]
+            if active + len(selections) > limit:
                 raise ValueError('The transfer queue is full. Wait for a download to finish.')
-            row = db.execute('''UPDATE tracks SET status='submitting', selected=?, batch_id=?, error=NULL, updated_at=?,
-                bulk_best=CASE WHEN status='approved' THEN bulk_best END,
-                bulk_fallback=CASE WHEN status='approved' THEN bulk_fallback END
-                WHERE id=? AND status=? AND updated_at=? AND (?=0 OR review_only=0) RETURNING *''',
-                (json.dumps(candidate), batch_id, time.time(), track['id'], track['status'], track['updated_at'], automatic)).fetchone()
-            if row is None:
-                raise ValueError('This track changed before it could be submitted.')
-            return self.decode(row)
+            started = []
+            now = time.time()
+            for track, candidate in selections:
+                row = db.execute('''UPDATE tracks SET status='submitting', selected=?, batch_id=?, error=NULL, updated_at=?,
+                    bulk_best=CASE WHEN status='approved' THEN bulk_best END,
+                    bulk_fallback=CASE WHEN status='approved' THEN bulk_fallback END
+                    WHERE id=? AND status=? AND updated_at=? RETURNING *''',
+                    (json.dumps(candidate), batch_id, now, track['id'], track['status'], track['updated_at'])).fetchone()
+                if row is None:
+                    raise ValueError('This track changed before it could be submitted.')
+                started.append(self.decode(row))
+            return started
 
     def filter_choices(self, kind, playlist_id=None, query=''):
         column = {'artist': 'artists', 'genre': 'genres'}[kind]
