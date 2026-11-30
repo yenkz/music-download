@@ -19,33 +19,4 @@ help:
 
 setup:
 	$(PYTHON) scripts/setup.py
-
-up: setup
-	$(COMPOSE) up -d --build
-
-local: setup
-	$(COMPOSE) up -d slskd
-	sh scripts/run-local.sh
-
-down:
-	$(COMPOSE) down
-
-recreate: setup
-	$(COMPOSE) up -d --force-recreate
-
-status:
-	$(COMPOSE) ps
-
-logs:
-	$(COMPOSE) logs --tail=$(TAIL) $(SERVICE)
-
-config:
-	$(COMPOSE) config --quiet
-
-test: .venv/.requirements-installed
-	.venv/bin/python -m unittest discover -s tests -v
-
-.venv/.requirements-installed: requirements.txt
-	@test -x .venv/bin/python || $(PYTHON) -m venv .venv
-	.venv/bin/python -m pip install -r requirements.txt
-	@touch $@
+ 
