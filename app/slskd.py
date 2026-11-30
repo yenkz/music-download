@@ -94,8 +94,8 @@ class Slskd:
         response.raise_for_status()
         return response.json()
 
-    async def downloads(self):
-        response = await self.request('GET', 'transfers/downloads')
+    async def downloads(self, *, include_removed=False):
+        response = await self.request('GET', 'transfers/downloads', params={'includeRemoved': str(include_removed).lower()})
         response.raise_for_status()
         return [file for user in response.json() for directory in user.get('directories', []) for file in directory.get('files', [])]
 

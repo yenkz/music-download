@@ -5,6 +5,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 
+DEFAULT_DOWNLOAD_SLOTS = 20
+
+
 @dataclass
 class Config:
     data_dir: Path
@@ -13,10 +16,15 @@ class Config:
     slskd_api_key: str
     spotify_client_id: str
     spotify_redirect_uri: str
+    apple_music_token: str = ''
+    apple_music_storefront: str = 'us'
+    genre_deezer_enabled: bool = False
+    slskd_download_slots: int = DEFAULT_DOWNLOAD_SLOTS
 
     @classmethod
     def from_env(cls):
         load_dotenv()
+        storefront = os.getenv('APPLE_MUSIC_STOREFRONT', 'us').strip().lower()
         return cls(
             Path(os.getenv('APP_DATA_DIR', './data/app')),
             [Path(p).expanduser() for p in os.getenv('MUSIC_DIRS', './downloads').split(';') if p],
@@ -24,4 +32,8 @@ class Config:
             os.getenv('SLSKD_API_KEY', ''),
             os.getenv('SPOTIFY_CLIENT_ID', ''),
             os.getenv('SPOTIFY_REDIRECT_URI', 'http://127.0.0.1:8765/api/spotify/callback'),
+            os.getenv('APPLE_MUSIC_DEVELOPER_TOKEN', ''),
+            storefront if storefront.isascii() and len(storefront) == 2 and storefront.isalpha() else 'us',
+            os.getenv('GENRE_LOOKUP_DEEZER', '').strip().lower() in {'1', 'true', 'yes'},
+            int(os.getenv('DOWNLOAD_SLOTS') or DEFAULT_DOWNLOAD_SLOTS),
         )

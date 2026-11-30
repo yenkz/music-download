@@ -11,9 +11,10 @@ METADATA_TIME_LIMIT = 60
 
 
 class LikedSongsImport:
-    def __init__(self, spotify, db):
+    def __init__(self, spotify, db, on_import):
         self.spotify = spotify
         self.db = db
+        self.on_import = on_import
         self.task = None
         self.progress = self.initial_status('idle')
 
@@ -60,6 +61,7 @@ class LikedSongsImport:
             tracks, skipped = await self.spotify.read_liked_songs(self.report_progress)
             self.progress['phase'] = 'saving'
             result = await self.write(self.db.import_playlist, 'Liked Songs', 'spotify:liked-songs', 'spotify', tracks, skipped)
+            self.on_import()
         except SpotifyError as exc:
             self.progress.update(phase='error', error=str(exc))
             return

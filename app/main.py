@@ -14,6 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import Config
 from .db import Database
+from .genre_enrichment import GenreEnrichment
 from .importers import parse_csv
 from .library import scan_library
 from .liked_import import LikedSongsImport
@@ -89,8 +90,9 @@ def create_app(config=None, start_worker=True):
     db = Database(config.data_dir / 'library.sqlite3')
     client = httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False)
     slskd, spotify = Slskd(config, client), Spotify(config, client)
-    service = QueueService(db, slskd)
-    liked_import = LikedSongsImport(spotify, db)
+    service = QueueService(db, slskd, download_slots=config.slskd_download_slots)
+    genre_enrichment = GenreEnrichment(config, db, client)
+    liked_import = LikedSongsImport(spotify, db, genre_enrichment.notify)
     scan_lock = asyncio.Lock()
     liked_import_lock = asyncio.Lock()
     index_html = library_shell()
@@ -99,10 +101,14 @@ def create_app(config=None, start_worker=True):
     async def lifespan(app):
         if start_worker:
             service.start()
-        yield
-        await liked_import.stop()
-        await service.stop()
-        await client.aclose()
+        genre_enrichment.start()
+        try:
+            yield
+        finally:
+            await liked_import.stop()
+            await genre_enrichment.stop()
+            await service.stop()
+            await client.aclose()
 
     app = FastAPI(title='Playlist Bridge', lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.db, app.state.service, app.state.spotify, app.state.slskd = db, service, spotify, slskd
@@ -142,7 +148,7 @@ def create_app(config=None, start_worker=True):
 
     @app.get('/api/status')
     async def status():
-        return db.summary() | {'settings': db.settings(), 'spotify': {'configured': bool(config.spotify_client_id),
+        return db.summary() | {'settings': db.settings(), 'genre_jobs': db.genre_jobs(), 'spotify': {'configured': bool(config.spotify_client_id),
             'connected': bool(spotify.tokens), 'liked_songs_access': spotify.can_read_liked_songs,
             'liked_songs_import': liked_import.status(), 'redirect_uri': config.spotify_redirect_uri},
             'slskd_configured': bool(config.slskd_api_key), 'queue_error': service.last_error,
@@ -179,6 +185,11 @@ def create_app(config=None, start_worker=True):
     async def selected_tracks(body: TrackSelectionInput):
         return {'items': db.selected_tracks(body.track_ids, body.artists, body.playlist_id)}
 
+    async def save_playlist(name, source_key, source, parsed, skipped):
+        result = await asyncio.to_thread(db.import_playlist, name, source_key, source, parsed, skipped)
+        genre_enrichment.notify()
+        return result
+
     @app.post('/api/import/csv')
     async def import_csv(files: list[UploadFile] = File(...), name: str = Form('')):
         results = []
@@ -192,7 +203,7 @@ def create_app(config=None, start_worker=True):
                 parsed, skipped = parse_csv(data)
                 playlist_name = name.strip() if name.strip() and len(files) == 1 else Path(file.filename or 'Playlist.csv').stem
                 key = 'csv:'+hashlib.sha256(playlist_name.encode()).hexdigest()
-                result = await asyncio.to_thread(db.import_playlist, playlist_name, key, 'csv', parsed, skipped)
+                result = await save_playlist(playlist_name, key, 'csv', parsed, skipped)
                 results.append(result)
             except ValueError as exc:
                 results.append({'name': file.filename, 'error': str(exc)})
@@ -203,7 +214,7 @@ def create_app(config=None, start_worker=True):
     @app.post('/api/import/spotify')
     async def import_spotify(body: PlaylistInput):
         identity, name, parsed, skipped = await spotify.playlist(body.url)
-        return await asyncio.to_thread(db.import_playlist, name, 'spotify:'+identity, 'spotify', parsed, skipped)
+        return await save_playlist(name, 'spotify:'+identity, 'spotify', parsed, skipped)
 
     @app.post('/api/playlists/{playlist_id}/metadata')
     async def import_playlist_metadata(playlist_id: PositiveInt, file: UploadFile = File(...)):
@@ -223,7 +234,7 @@ def create_app(config=None, start_worker=True):
             raise ValueError('Liked Songs is already importing.')
         async with liked_import_lock:
             parsed, skipped = await spotify.liked_songs()
-            return await asyncio.to_thread(db.import_playlist, 'Liked Songs', 'spotify:liked-songs', 'spotify', parsed, skipped)
+            return await save_playlist('Liked Songs', 'spotify:liked-songs', 'spotify', parsed, skipped)
 
     @app.post('/api/import/spotify/liked-songs/start', status_code=202)
     async def start_liked_songs_import():

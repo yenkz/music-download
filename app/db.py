@@ -13,6 +13,7 @@ DEFAULT_SETTINGS = {'quality': 'flac_mp3', 'min_bitrate': 320, 'duration_toleran
                     'auto_download': False, 'queue_running': False}
 ACTIVE_TRANSFERS = "('submitting','queued','downloading')"
 NO_FALLBACK_WARNING = 'No strong fallback was found.'
+REMOTE_ENQUEUE_TIMEOUT = '%Download failed to enqueue remotely after hard time limit%'
 BULK_ATTENTION = '''(error IS NOT NULL OR bulk_warning IS NOT NULL OR status IN ('not_found','failed','skipped')
     OR (status='review' AND (bulk_best IS NULL OR bulk_fallback IS NULL)))'''
 
@@ -98,6 +99,10 @@ class Database:
                 CREATE TABLE IF NOT EXISTS playlist_tracks (
                     playlist_id INTEGER REFERENCES playlists(id), track_id INTEGER REFERENCES tracks(id),
                     position INTEGER NOT NULL, PRIMARY KEY(playlist_id, track_id));
+                CREATE TABLE IF NOT EXISTS genre_jobs (
+                    playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+                    revision INTEGER NOT NULL, phase TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT 0,
+                    warning TEXT);
                 CREATE TABLE IF NOT EXISTS local_files (
                     path TEXT PRIMARY KEY, metadata_key TEXT NOT NULL, isrc TEXT NOT NULL,
                     duration_ms INTEGER NOT NULL, mtime REAL NOT NULL);
@@ -202,7 +207,64 @@ class Database:
                 for kind, value in track.identities():
                     db.execute('INSERT OR IGNORE INTO identities VALUES (?,?,?)', (kind, value, track_id))
                 db.execute('INSERT OR IGNORE INTO playlist_tracks VALUES (?,?,?)', (playlist_id, track_id, position))
+            db.execute("""INSERT INTO genre_jobs(playlist_id,revision,phase) VALUES (?,1,'queued')
+                ON CONFLICT(playlist_id) DO UPDATE SET
+                    revision=revision+1, phase='queued', updated=0, warning=NULL""", (playlist_id,))
         return {'playlist_id': playlist_id, 'name': name, 'new': new, 'duplicates': duplicates, 'skipped': skipped}
+
+    def recover_genre_jobs(self):
+        with self.connect() as db:
+            db.execute("UPDATE genre_jobs SET phase='queued' WHERE phase='running'")
+
+    def claim_genre_job(self):
+        with self.connect() as db:
+            job = db.execute("""UPDATE genre_jobs SET phase='running'
+                WHERE playlist_id=(SELECT j.playlist_id FROM genre_jobs j JOIN playlists p ON p.id=j.playlist_id
+                    WHERE j.phase='queued' ORDER BY p.imported_at, j.playlist_id LIMIT 1)
+                RETURNING playlist_id, revision""").fetchone()
+            return (job['playlist_id'], job['revision']) if job else None
+
+    def genre_jobs(self):
+        with self.connect() as db:
+            return {row['playlist_id']: dict(row) for row in db.execute(
+                'SELECT playlist_id, phase, updated, warning FROM genre_jobs')}
+
+    def genre_job_tracks(self, playlist_id):
+        with self.connect() as db:
+            return [self.decode(row) for row in db.execute("""SELECT t.id,t.title,t.artists,t.album,t.release_year,
+                t.duration_ms,t.spotify_id,t.isrc,t.genres,t.bpm FROM tracks t JOIN playlist_tracks pt ON t.id=pt.track_id
+                WHERE pt.playlist_id=? ORDER BY pt.position,t.id""", (playlist_id,))]
+
+    def save_genre_job(self, job, updates=(), *, phase='running', warning=None):
+        playlist_id, revision = job
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute("""SELECT 1 FROM genre_jobs
+                WHERE playlist_id=? AND revision=? AND phase='running'""", job).fetchone()
+            if not current:
+                return False
+            changed = 0
+            for track_id, tags, bpm in updates:
+                track = db.execute("""SELECT t.id,t.genres,t.bpm,t.release_year FROM tracks t
+                    JOIN playlist_tracks pt ON t.id=pt.track_id WHERE pt.playlist_id=? AND t.id=?""",
+                    (playlist_id, track_id)).fetchone()
+                if track:
+                    changed += self.merge_metadata(db, track, tags, bpm)
+            db.execute('UPDATE genre_jobs SET phase=?, warning=?, updated=updated+? WHERE playlist_id=?',
+                       (phase, warning, changed, playlist_id))
+            return True
+
+    @staticmethod
+    def merge_metadata(db, existing, tags, bpm=None, year=None):
+        saved = json.loads(existing['genres'])
+        genres = genre_tags(saved + tags)
+        bpm = existing['bpm'] or bpm
+        year = existing['release_year'] or year
+        if (saved, existing['bpm'], existing['release_year']) == (genres, bpm, year):
+            return False
+        db.execute('UPDATE tracks SET genres=?, bpm=?, release_year=? WHERE id=?',
+                   (json.dumps(genres), bpm, year, existing['id']))
+        return True
 
     def enrich_spotify_tracks(self, tracks: list[Track], playlist_id=None):
         updated = set()
@@ -216,14 +278,8 @@ class Database:
                             WHERE pt.playlist_id=? AND pt.track_id=t.id))''', (kind, value, playlist_id, playlist_id)).fetchone()
                     if existing:
                         break
-                if existing:
-                    genres = genre_tags(json.loads(existing['genres']) + track.genres)
-                    bpm = existing['bpm'] or track.bpm
-                    year = existing['release_year'] or track.release_year
-                    if (json.loads(existing['genres']), existing['bpm'], existing['release_year']) != (genres, bpm, year):
-                        db.execute('UPDATE tracks SET genres=?, bpm=?, release_year=? WHERE id=?',
-                                   (json.dumps(genres), bpm, year, existing['id']))
-                        updated.add(existing['id'])
+                if existing and self.merge_metadata(db, existing, track.genres, track.bpm, track.release_year):
+                    updated.add(existing['id'])
         return len(updated)
 
     @staticmethod
@@ -348,6 +404,18 @@ class Database:
     def active_count(self):
         with self.connect() as db:
             return db.execute(f'SELECT COUNT(*) FROM tracks WHERE status IN {ACTIVE_TRANSFERS}').fetchone()[0]
+
+    def timed_out_transfers(self):
+        with self.connect() as db:
+            return db.execute("""SELECT id, batch_id, error FROM tracks
+                WHERE status='failed' AND batch_id IS NOT NULL AND error LIKE ?""", (REMOTE_ENQUEUE_TIMEOUT,)).fetchall()
+
+    def recover_timed_out_transfer(self, track, status, progress):
+        with self.connect() as db:
+            db.execute("""UPDATE tracks SET status=?, progress=?, error=NULL, updated_at=?,
+                bulk_warning=CASE WHEN ?='downloaded' THEN NULL ELSE bulk_warning END
+                WHERE id=? AND batch_id=? AND status='failed' AND error=?""",
+                (status, progress, time.time(), status, track['id'], track['batch_id'], track['error']))
 
     def approval_next(self):
         with self.connect() as db:

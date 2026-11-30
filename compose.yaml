@@ -11,8 +11,12 @@ services:
       MUSIC_DIRS: /music/downloads;/music/library
       SLSKD_URL: http://slskd:5030
       SLSKD_API_KEY: ${SLSKD_API_KEY}
+      DOWNLOAD_SLOTS: ${DOWNLOAD_SLOTS:-20}
       SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
       SPOTIFY_REDIRECT_URI: http://127.0.0.1:8765/api/spotify/callback
+      APPLE_MUSIC_DEVELOPER_TOKEN: ${APPLE_MUSIC_DEVELOPER_TOKEN:-}
+      APPLE_MUSIC_STOREFRONT: ${APPLE_MUSIC_STOREFRONT:-us}
+      GENRE_LOOKUP_DEEZER: ${GENRE_LOOKUP_DEEZER:-false}
     volumes:
       - ./data/app:/data
       - type: bind

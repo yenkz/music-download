@@ -60,6 +60,14 @@
             <button type="button" id="close-filters" class="icon-button" aria-label="Close filters">×</button>
           </div>
           <div class="filter-fields">
+            <fieldset class="facet">
+              <legend>Track title</legend>
+              <input id="filter-title" name="title" type="search" maxlength="500" aria-label="Track title contains" placeholder="Any title">
+            </fieldset>
+            <fieldset class="facet">
+              <legend>Album</legend>
+              <input id="filter-album" name="album" type="search" maxlength="500" aria-label="Album contains" placeholder="Any album">
+            </fieldset>
             <fieldset class="facet artist-facet">
               <legend>Artists</legend>
               <input id="artist-input" type="search" placeholder="Search artists" aria-label="Find an artist" aria-controls="artist-choices" maxlength="200" autocomplete="off">
@@ -72,7 +80,7 @@
             <fieldset class="facet genre-facet">
               <legend>Genre or style</legend>
               <div class="genre-fields">
-                <label>Include<input name="genre" maxlength="2000" placeholder="House, techno"></label>
+                <label>Include<input id="filter-genre" name="genre" maxlength="2000" placeholder="House, techno"></label>
                 <label>Exclude<input name="exclude_genre" maxlength="2000" placeholder="Pop, rock, metal"></label>
               </div>
               <div class="tag-list genre-shortcuts" aria-label="Quick genre exclusions">
@@ -80,6 +88,17 @@
               </div>
               <label class="check-label"><input name="keep_unknown_genre" type="checkbox" checked> Keep untagged tracks when excluding genres</label>
               <p id="genre-coverage" class="facet-note"></p>
+            </fieldset>
+            <fieldset class="facet">
+              <legend>Status</legend>
+              <select id="filter-status" name="status" aria-label="Track status"><option value="">All statuses</option></select>
+            </fieldset>
+            <fieldset class="facet">
+              <legend>Length (m:ss)</legend>
+              <div class="filter-range">
+                <label>Min<input id="filter-duration" name="duration_from" maxlength="15" pattern="[0-9]+(:[0-5][0-9])?" title="Enter seconds or minutes and seconds (m:ss)" aria-label="Minimum track length" placeholder="Any"></label>
+                <label>Max<input name="duration_to" maxlength="15" pattern="[0-9]+(:[0-5][0-9])?" title="Enter seconds or minutes and seconds (m:ss)" aria-label="Maximum track length" placeholder="Any"></label>
+              </div>
             </fieldset>
             <fieldset class="facet">
               <legend>Release year</legend>
@@ -119,17 +138,22 @@
         <div><strong id="batch-banner-name"></strong><p id="batch-banner-state" role="status"></p></div>
         <button id="open-batch" class="button compact">View batch</button>
       </div>
-      <div id="selection-toolbar" class="selection-toolbar" hidden><strong id="selection-count" role="status">0 selected</strong><button id="clear-selection" class="text-button">Clear selection</button></div>
+      <div class="table-controls">
+        <div id="selection-toolbar" class="selection-toolbar" hidden><strong id="selection-count" role="status">0 selected</strong><button id="clear-selection" class="text-button">Clear selection</button></div>
+        <label class="page-size">Tracks per page
+          <select id="page-size"><option value="50">50</option><option value="100">100</option><option value="150">150</option><option value="200">200</option></select>
+        </label>
+      </div>
       <div class="table-wrap">
         <table>
           <thead><tr>
             <th class="selection-col"><input id="select-page" type="checkbox" aria-label="Select all tracks on this page"></th>
             <th class="number-col">#</th>
-            <th>TRACK / ARTIST</th>
-            <th class="album-col">ALBUM</th>
-            <th class="genre-col">GENRE</th>
-            <th class="length-col">LENGTH</th>
-            <th>STATUS</th>
+            <th><button class="column-filter" type="button" data-column-filter="title" aria-label="Filter by track title or artist" aria-controls="filter-panel">TRACK / ARTIST<span class="filter-toggle-icon" aria-hidden="true"></span></button></th>
+            <th class="album-col"><button class="column-filter" type="button" data-column-filter="album" aria-label="Filter by album" aria-controls="filter-panel">ALBUM<span class="filter-toggle-icon" aria-hidden="true"></span></button></th>
+            <th class="genre-col"><button class="column-filter" type="button" data-column-filter="genre" aria-label="Filter by genre" aria-controls="filter-panel">GENRE<span class="filter-toggle-icon" aria-hidden="true"></span></button></th>
+            <th class="length-col"><button class="column-filter" type="button" data-column-filter="duration" aria-label="Filter by track length" aria-controls="filter-panel">LENGTH<span class="filter-toggle-icon" aria-hidden="true"></span></button></th>
+            <th><button class="column-filter" type="button" data-column-filter="status" aria-label="Filter by status" aria-controls="filter-panel">STATUS<span class="filter-toggle-icon" aria-hidden="true"></span></button></th>
             <th class="action-col"></th>
           </tr></thead>
           <tbody id="tracks"></tbody>
@@ -144,7 +168,7 @@
     <form id="settings-form"><label>Preferred format<select name="quality"><option value="flac_mp3">FLAC first, then MP3</option><option value="mp3">MP3 only</option><option value="any">Any supported audio format</option></select></label>
       <div class="form-grid"><label>Minimum MP3 bitrate<select name="min_bitrate"><option value="320">320 kbps</option><option value="256">256 kbps</option><option value="192">192 kbps</option><option value="0">Any bitrate</option></select></label><label>Duration tolerance (seconds)<input name="duration_tolerance" type="number" min="1" max="30" required></label></div>
       <div class="form-grid"><label>Search time (seconds)<input name="search_seconds" type="number" min="5" max="60" required></label><label>Parallel searches<select name="search_workers"><option value="1">1</option><option value="2">2</option></select></label></div>
-      <label>Maximum queued / active transfers<input name="max_inflight" type="number" min="1" max="200" required><small>slskd has a separate limit of 20 simultaneous downloads by default.</small></label>
+      <label>Maximum queued / active transfers<input name="max_inflight" type="number" min="1" max="200" required><small>Approved downloads wait here when slskd's download slots are full.</small></label>
       <label class="switch-label"><input name="auto_download" type="checkbox"><span><b>Auto-download strong matches from individual searches</b><small>Requires title, primary artist, version, and duration matches. Bulk downloads require one confirmation.</small></span></label>
       <div class="settings-info"><b>Spotify setup</b><p>Set your Client ID in <code>.env</code> and register this redirect URI in the Spotify developer dashboard:</p><code id="redirect-uri"></code><p>PKCE login uses no client secret.</p><b>Local music folders</b><p id="music-dirs"></p></div>
       <div class="dialog-actions"><button id="spotify-disconnect" class="text-button" type="button">Disconnect Spotify</button><button class="button primary" type="submit">Save preferences</button></div>

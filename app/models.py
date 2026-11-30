@@ -20,6 +20,10 @@ def spotify_id(value: str, kind: str = 'track') -> str:
     return match[1] if match else ''
 
 
+def isrc_key(value: str) -> str:
+    return re.sub('[^A-Z0-9]', '', value.upper())
+
+
 def release_year(value) -> int | None:
     match = re.match(r'^([1-9][0-9]{3})(?:$|[-/])', str(value).strip())
     return int(match[1]) if match else None
@@ -98,4 +102,4 @@ class Track:
         if self.spotify_id:
             yield 'spotify', self.spotify_id
         if self.isrc:
-            yield 'isrc', re.sub('[^A-Z0-9]', '', self.isrc.upper())
+            yield 'isrc', isrc_key(self.isrc)

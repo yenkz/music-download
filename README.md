@@ -58,6 +58,24 @@ When Liked Songs or another playlist is unavailable through your own app, you ca
 
 CSV filenames identify playlists: reimporting the same filename refreshes its membership. Use distinct filenames for distinct playlists. Spotify playlist IDs identify direct imports. Imports only update metadata and membership; they do not start downloads. Removing a song from a refreshed playlist does not delete its library record or music file.
 
+### Automatic genre lookup
+
+Spotify, Liked Songs, and CSV imports queue a background lookup as soon as the playlist is saved. The sidebar shows progress and the filters read new genres and BPM as they are saved. The app resumes unfinished jobs after a restart.
+
+The local catalog matches Beatport by ISRC, title, and duration, and applies verified Bandcamp CSV tags by Spotify ID or ISRC. It fills remaining genre gaps with Discogs release matches and MusicBrainz artist tags. Build or refresh the catalog with the snapshots you want available:
+
+```sh
+.venv/bin/python -m app.genre_catalog \
+  --beatport snapshots/bp_track.csv snapshots/bp_genre.csv snapshots/bp_subgenre.csv \
+  --discogs snapshots/discogs_masters.xml.gz \
+  --musicbrainz snapshots/artist_genres_extract.jsonl.gz snapshots/musicbrainz_genres.json \
+  --bandcamp-csv data/liked-songs-bandcamp-styles.csv
+```
+
+The command replaces `data/app/genre-catalog.sqlite3` atomically, so include all the sources you want to keep. Beatport's track file can also be the ZIP containing `bp_track.csv`. Get the inputs from the [Beatport snapshot](https://www.kaggle.com/datasets/mcfurland/10-m-beatport-tracks-spotify-audio-features), [Discogs monthly dumps](https://data.discogs.com/), and [Soundlore MusicBrainz extract](https://github.com/aydearcas/Soundlore/tree/main/sources). Pass `--bandcamp-csv` once for each verified metadata CSV. [Bandcamp’s documented API](https://bandcamp.com/developer) covers label and fulfillment accounts.
+
+Optional live lookups use recording IDs for tracks still missing genres. Set `APPLE_MUSIC_DEVELOPER_TOKEN` and optionally `APPLE_MUSIC_STOREFRONT` (defaults to `us`) for [Apple Music](https://developer.apple.com/documentation/applemusicapi/get-multiple-catalog-songs-by-isrc). Set `GENRE_LOOKUP_DEEZER=true` to enable Deezer album genres. Both are off by default. Restart the bridge after changing these settings.
+
 ## Bulk workflow
 
 1. Select **Liked Songs** or another playlist in the sidebar. If you already have music files, set `LIBRARY_DIR` below and click **Scan local music**.
@@ -99,7 +117,7 @@ Docker gives slskd write access to `DOWNLOADS_DIR` and `INCOMPLETE_DIR`. The bri
 
 New setups save completed downloads directly in `DOWNLOADS_DIR`. To use this layout with an existing `data/slskd/slskd.yml`, set `transfers.download.destination.subdirectory` to the quoted string `'{}'`. With `transfers.download.destination.exists` set to `rename`, slskd gives incoming files a unique name when their filename is already in use.
 
-The app limits simultaneous searches to two and bounds the transfer queue. slskd independently allows 20 parallel download slots; actual concurrency depends on peers’ availability and upload queues. One slskd instance handles multiple transfers; additional containers are unnecessary. The download speed setting is in KiB/s. Downloads and partial files persist in separate host folders. Use a separate Soulseek account if another Soulseek client is already connected: concurrent logins to one account can disconnect each other. For better reachability, forward router TCP port 50300 to this machine, if your network permits it. slskd’s [Docker guide](https://github.com/slskd/slskd/blob/0.26.0/docs/docker.md) and [configuration guide](https://github.com/slskd/slskd/blob/0.26.0/docs/config.md) explain its settings. The integration and image are pinned to **slskd 0.26.0**, including its batch-download API.
+The app limits simultaneous searches to two and holds approved downloads until a slskd slot is available. The limit in Download preferences works within `DOWNLOAD_SLOTS`, which defaults to 20 and also counts downloads started directly in slskd. Actual download speed depends on peers’ availability and upload queues. One slskd instance handles multiple transfers; additional containers are unnecessary. The download speed setting is in KiB/s. Downloads and partial files persist in separate host folders. Use a separate Soulseek account if another Soulseek client is already connected: concurrent logins to one account can disconnect each other. For better reachability, forward router TCP port 50300 to this machine, if your network permits it. slskd’s [Docker guide](https://github.com/slskd/slskd/blob/0.26.0/docs/docker.md) and [configuration guide](https://github.com/slskd/slskd/blob/0.26.0/docs/config.md) explain its settings. The integration and image are pinned to **slskd 0.26.0**, including its batch-download API.
 
 ## Run the app directly on macOS
 

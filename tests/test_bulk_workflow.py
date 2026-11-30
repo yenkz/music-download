@@ -93,6 +93,63 @@ class BulkWorkflowTests(unittest.TestCase):
 
 
 class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bridge_waits_for_download_slots_used_by_other_transfers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / 'library.sqlite3')
+            db.import_playlist('Test', 'test', 'csv', [
+                Track('Approved song', ['Artist']), Track('Reviewed song', ['Artist']),
+            ])
+            db.update(1, status='approved', selected=BEST)
+            db.update(2, status='review', candidates=[FALLBACK])
+            slskd = AsyncMock()
+            remote = {'state': 'Queued, Remotely'}
+            slskd.downloads.return_value = [remote, {'state': 'InProgress'}]
+            service = QueueService(db, slskd, download_slots=2)
+
+            await service.sync()
+            service.schedule(db.settings())
+            self.assertEqual(db.get_track(1)['status'], 'approved')
+            with self.assertRaisesRegex(ValueError, 'queue is full'):
+                await service.submit(2, 0)
+            slskd.enqueue.assert_not_awaited()
+
+            slskd.downloads.return_value = [remote, {'state': 'Completed, Succeeded'}]
+            slskd.enqueue.return_value = {'transfers': [remote]}
+            await service.sync()
+            service.schedule(db.settings())
+            await asyncio.gather(*service.submissions)
+            self.assertEqual(db.get_track(1)['status'], 'queued')
+            slskd.enqueue.assert_awaited_once()
+
+    async def test_sync_restores_late_downloads_after_enqueue_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / 'library.sqlite3')
+            db.import_playlist('Test', 'test', 'csv', [
+                Track('Collected song', ['Artist']), Track('Queued song', ['Artist']), Track('Cancelled song', ['Artist']),
+            ])
+            error = 'Download failed to enqueue remotely after hard time limit of 180 secs'
+            warning = f'Best source failed. Using the confirmed fallback. {error}'
+            for track_id, batch_id in enumerate(('collected', 'queued', 'cancelled'), start=1):
+                db.update(track_id, status='failed', batch_id=batch_id, error=error, bulk_warning=warning)
+            slskd = AsyncMock()
+            slskd.downloads.return_value = [
+                {'batchId': 'collected', 'state': 'Completed, Succeeded', 'percentComplete': 100, 'removed': True},
+                {'batchId': 'queued', 'state': 'Queued, Remotely'},
+                {'batchId': 'cancelled', 'state': 'Completed, Cancelled', 'removed': True},
+            ]
+            service = QueueService(db, slskd)
+
+            await service.sync()
+
+            collected = db.get_track(1)
+            self.assertEqual((collected['status'], collected['progress']), ('downloaded', 100))
+            self.assertIsNone(collected['error'])
+            self.assertIsNone(collected['bulk_warning'])
+            self.assertEqual(db.get_track(2)['status'], 'queued')
+            self.assertEqual(db.get_track(3)['status'], 'failed')
+            slskd.downloads.assert_awaited_once_with(include_removed=True)
+            slskd.enqueue.assert_not_awaited()
+
     async def test_review_searches_continue_with_full_queue_and_reconciliation_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             db = Database(Path(directory) / 'library.sqlite3')

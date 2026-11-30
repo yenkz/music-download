@@ -3,14 +3,17 @@
 const $ = selector => document.querySelector(selector);
 const number = value => Number(value || 0).toLocaleString();
 const count = (value, noun) => `${number(value)} ${noun}${value === 1 ? '' : 's'}`;
-const pageSize = 50;
+const pageSizeSelect = $('#page-size');
+const columnFilters = document.querySelectorAll('[data-column-filter]');
 const bulkPageSize = 20;
-const defaults = {artist: '', genre: '', exclude_genre: '', keep_unknown_genre: true, keep_unknown_bpm: true};
+const defaults = {title: '', album: '', artist: '', genre: '', exclude_genre: '', status: '',
+  keep_unknown_genre: true, keep_unknown_bpm: true};
 const labels = {ready: 'Ready', pending: 'Waiting to search', searching: 'Searching', review: 'Review matches',
   not_found: 'Not found', approved: 'Approved', submitting: 'Confirming transfer', queued: 'Queued',
   downloading: 'Downloading', downloaded: 'Collected', failed: 'Failed', skipped: 'Skipped'};
 
-let overview, library, playlist = null, statusFilter = '', page = 0, renderedPage = 0, criteria = {...defaults};
+let overview, library, playlist = null, criteria = {...defaults};
+let page = 0, renderedPage = 0, pageSize = Number(pageSizeSelect.value), renderedPageSize = pageSize;
 let listRequest = 0, selectionRequest = 0, choiceRequest = 0, selectedDownloadable = 0;
 let draftArtists = [], queryTimer, artistTimer, toastTimer;
 let artistChoices = [];
@@ -101,7 +104,6 @@ async function action(button, work, onError = message => toast(message, true)) {
 function scope() {
   const fields = {...criteria, query: $('#search').value.trim()};
   if (playlist !== null) fields.playlist_id = playlist;
-  if (statusFilter) fields.status = statusFilter;
   return fields;
 }
 
@@ -109,10 +111,12 @@ function viewName() {
   return overview?.playlists.find(item => item.id === playlist)?.name || 'Your library';
 }
 
-function formatTime(ms) {
-  if (!ms) return '—';
-  const seconds = Math.round(ms / 1000);
+function formatDuration(seconds) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function formatTime(ms) {
+  return ms ? formatDuration(Math.round(ms / 1000)) : '—';
 }
 
 function resetView() {
@@ -131,7 +135,6 @@ function resetView() {
 function selectPlaylist(id, {scroll = false} = {}) {
   hideFilters(false);
   playlist = id;
-  statusFilter = '';
   criteria = {...defaults};
   $('#search').value = '';
   resetView();
@@ -157,7 +160,10 @@ function renderNavigation() {
     buttons.forEach((button, index) => {
       const item = overview.playlists[index];
       const detail = button.querySelector('small');
-      const label = `${count(item.track_count, 'track')} · ${number(item.downloaded)} collected`;
+      const genreJob = overview.genre_jobs?.[item.id];
+      const lookingUp = ['queued', 'running'].includes(genreJob?.phase);
+      const progress = lookingUp ? 'Looking up styles…' : `${number(item.downloaded)} collected`;
+      const label = `${count(item.track_count, 'track')} · ${progress}`;
       if (detail.textContent !== label) detail.textContent = label;
       const active = item.id === playlist;
       button.classList.toggle('active', active);
@@ -174,7 +180,7 @@ function renderViewHeading() {
   document.body.classList.toggle('playlist-focus', playlist !== null);
   setText('#view-title', viewName());
   for (const tab of document.querySelectorAll('.filter')) {
-    const active = tab.dataset.status === statusFilter;
+    const active = tab.dataset.status === criteria.status;
     tab.classList.toggle('active', active);
     tab.setAttribute('aria-pressed', String(active));
   }
@@ -228,6 +234,7 @@ function renderQueueNote() {
   const c = overview?.counts || {};
   const hasWork = c.pending || c.searching || c.approved;
   const importState = overview?.spotify.liked_songs_import;
+  const genreJob = overview?.genre_jobs?.[playlist];
   let message = overview?.queue_error ? `Queue status · ${overview.queue_error}` : '';
   if (hasWork && !overview.settings.queue_running) message = 'Queue paused.';
   if (slskdConnected === false) message = 'Soulseek is offline. Reconnect slskd to resume searching and transfers.';
@@ -235,6 +242,14 @@ function renderQueueNote() {
     message = [message, 'Checking available genre and BPM metadata…'].filter(Boolean).join(' ');
   } else if (importState?.warning && importState.result?.playlist_id === playlist) {
     message = [message, importState.warning].filter(Boolean).join(' ');
+  }
+  if (genreJob) {
+    let lookup = '';
+    if (['queued', 'running'].includes(genreJob.phase)) lookup = 'Looking up genres and styles…';
+    if (genreJob.phase === 'complete') {
+      lookup = genreJob.updated ? `Catalog metadata added to ${count(genreJob.updated, 'track')}.` : 'Genre lookup finished.';
+    }
+    message = [message, lookup, genreJob.warning].filter(Boolean).join(' ');
   }
   setText('#queue-note', message);
   note.hidden = !message;
@@ -274,6 +289,7 @@ async function loadTracks({poll = false} = {}) {
     }
     library = next;
     renderedPage = page;
+    renderedPageSize = pageSize;
     renderTracks(next.items);
     renderFilters();
     const current = overview?.playlists.find(item => item.id === playlist);
@@ -287,7 +303,11 @@ async function loadTracks({poll = false} = {}) {
     await refreshSelectionCount();
   } catch (error) {
     if (request === listRequest) {
-      if (library) page = renderedPage;
+      if (library) {
+        page = renderedPage;
+        pageSize = renderedPageSize;
+        pageSizeSelect.value = String(pageSize);
+      }
       toast(error.message, true);
     }
   } finally {
@@ -352,7 +372,7 @@ function trackRow(track) {
   trackCell.append(body);
   const state = node('td');
   const badge = node('span', `status ${track.status}`, labels[track.status] || track.status);
-  badge.title = [track.error, track.bulk_warning].filter(Boolean).join(' ');
+  badge.title = trackMessage(track);
   state.append(badge);
   if (track.status === 'downloading') {
     const progress = node('progress');
@@ -396,7 +416,7 @@ function updateViewControls() {
   const checked = rows.filter(row => selected.has(Number(row.dataset.trackId))).length;
   $('#select-page').checked = Boolean(rows.length && checked === rows.length);
   $('#select-page').indeterminate = checked > 0 && checked < rows.length;
-  const waitingForPage = !library || page !== renderedPage;
+  const waitingForPage = !library || page !== renderedPage || pageSize !== renderedPageSize;
   $('#select-page').disabled = waitingForPage || !rows.length;
   $('#previous').disabled = waitingForPage || page === 0;
   $('#next').disabled = waitingForPage || (page + 1) * pageSize >= library.total;
@@ -407,7 +427,7 @@ function updateViewControls() {
     if (checkbox.checked !== checked) checkbox.checked = checked;
     checkbox.disabled = waitingForPage;
     const position = row.querySelector('.track-number');
-    const label = String(renderedPage * pageSize + index + 1);
+    const label = String(renderedPage * renderedPageSize + index + 1);
     if (position.textContent !== label) position.textContent = label;
   });
 }
@@ -432,13 +452,17 @@ function tags(text) {
   return text.split(/[,;|]/).map(value => value.trim()).filter(Boolean);
 }
 
-function rangeLabel(from, to, unit = '') {
-  if (from !== undefined && to !== undefined) return `${from}–${to}${unit}`;
-  return from !== undefined ? `From ${from}${unit}` : `Up to ${to}${unit}`;
+function rangeLabel(from, to, unit, format = String) {
+  if (from !== undefined && to !== undefined) return `${format(from)}–${format(to)}${unit}`;
+  return from !== undefined ? `From ${format(from)}${unit}` : `Up to ${format(to)}${unit}`;
 }
 
 function renderFilters() {
   const chips = [];
+  for (const [field, label, value] of [['title', 'Title', criteria.title], ['album', 'Album', criteria.album],
+    ['status', 'Status', labels[criteria.status]]]) {
+    if (value) chips.push([`${label} · ${value}`, () => { criteria[field] = ''; }]);
+  }
   const groups = [
     ['artist', criteria.artist.split(';').filter(Boolean), 'Artist'],
     ['genre', tags(criteria.genre), 'Include'],
@@ -449,12 +473,22 @@ function renderFilters() {
       criteria[field] = values.filter(entry => entry !== value).join(field === 'artist' ? ';' : ', ');
     }]);
   }
-  for (const [field, unit, label] of [['year', '', 'Year'], ['bpm', ' BPM', 'Tempo']]) {
+  for (const [field, unit, label, format] of [['duration', '', 'Length', formatDuration], ['year', '', 'Year'], ['bpm', ' BPM', 'Tempo']]) {
     const from = criteria[`${field}_from`], to = criteria[`${field}_to`];
-    if (from !== undefined || to !== undefined) chips.push([`${label} · ${rangeLabel(from, to, unit)}`, () => {
+    if (from !== undefined || to !== undefined) chips.push([`${label} · ${rangeLabel(from, to, unit, format)}`, () => {
       delete criteria[`${field}_from`];
       delete criteria[`${field}_to`];
     }]);
+  }
+  const activeColumns = {
+    title: criteria.title || criteria.artist,
+    album: criteria.album,
+    genre: criteria.genre || criteria.exclude_genre,
+    duration: criteria.duration_from !== undefined || criteria.duration_to !== undefined,
+    status: criteria.status,
+  };
+  for (const button of columnFilters) {
+    button.classList.toggle('active', Boolean(activeColumns[button.dataset.columnFilter]));
   }
   const active = $('#applied-filters');
   const key = JSON.stringify(chips.map(([label]) => label));
@@ -582,7 +616,12 @@ function setFilterDraft(values) {
   form.reset();
   closeArtistChoices();
   draftArtists = values.artist.split(';').filter(Boolean);
-  for (const key of ['genre', 'exclude_genre', 'year_from', 'year_to', 'bpm_from', 'bpm_to']) form.elements[key].value = values[key] ?? '';
+  for (const key of ['title', 'album', 'status', 'genre', 'exclude_genre', 'year_from', 'year_to', 'bpm_from', 'bpm_to']) {
+    form.elements[key].value = values[key] ?? '';
+  }
+  for (const key of ['duration_from', 'duration_to']) {
+    form.elements[key].value = values[key] === undefined ? '' : formatDuration(values[key]);
+  }
   form.elements.keep_unknown_bpm.checked = values.keep_unknown_bpm;
   form.elements.keep_unknown_genre.checked = values.keep_unknown_genre;
   renderDraftArtists();
@@ -715,6 +754,15 @@ function sourceDetails(label, candidate) {
   return cell;
 }
 
+function trackMessage({bulk_warning, error}) {
+  const fallbackWarning = 'Best source failed. Using the confirmed fallback.';
+  const message = error && bulk_warning?.trim() === `${fallbackWarning} ${error.trim()}`
+    ? `The best source and fallback both failed. ${error.trim()}`
+    : [bulk_warning, error].filter(Boolean).join(' ');
+  return message.replace(/Download failed to enqueue remotely after hard time limit of (\d+) secs\b\.?/gi,
+    'slskd timed out after $1 seconds while queuing the download.');
+}
+
 function bulkTrack(track, previous) {
   const row = node('article', 'bulk-track');
   row.dataset.trackId = track.id;
@@ -730,7 +778,8 @@ function bulkTrack(track, previous) {
     else sources.append(sourceDetails('Selected file', track.selected));
     row.append(sources);
   }
-  if (track.error || track.bulk_warning) row.append(node('p', 'bulk-warning', [track.bulk_warning, track.error].filter(Boolean).join(' ')));
+  const message = trackMessage(track);
+  if (message) row.append(node('p', 'bulk-warning', message));
   if (track.status === 'review' && !track.bulk_best) {
     const review = node('button', 'text-button', 'Review file choices');
     review.onclick = () => action(review, () => openTrackMatches(track.id), setBulkError);
@@ -925,8 +974,15 @@ $('#drop-zone').ondrop = event => {
   importFiles([...event.dataTransfer.files]);
 };
 $('#all-tracks').onclick = () => { selectPlaylist(null, {scroll: true}); loadTracks(); };
+const filterStatus = $('#filter-status');
+filterStatus.append(...Object.entries(labels).map(([value, label]) => new Option(label, value)));
 for (const tab of document.querySelectorAll('.filter')) {
-  tab.onclick = () => { statusFilter = tab.dataset.status; applyViewChange(); };
+  tab.onclick = () => {
+    filterStatus.value = tab.dataset.status;
+    if (criteria.status === tab.dataset.status) return;
+    criteria.status = tab.dataset.status;
+    applyViewChange();
+  };
 }
 $('#search').oninput = () => {
   resetView();
@@ -936,6 +992,12 @@ $('#open-filters').onclick = () => {
   if ($('#filter-panel').hidden) showFilters();
   else hideFilters();
 };
+for (const button of columnFilters) {
+  button.onclick = () => {
+    if ($('#filter-panel').hidden) showFilters();
+    $(`#filter-${button.dataset.columnFilter}`).focus();
+  };
+}
 $('#close-filters').onclick = () => hideFilters();
 $('#filter-panel').onkeydown = event => {
   if (event.key === 'Escape') {
@@ -1001,11 +1063,18 @@ $('#metadata-filters').onsubmit = event => {
   if (!selectArtistFromInput()) return;
   const next = {...defaults, artist: draftArtists.join(';'), keep_unknown_bpm: form.elements.keep_unknown_bpm.checked,
     keep_unknown_genre: form.elements.keep_unknown_genre.checked};
+  for (const field of ['title', 'album', 'status']) next[field] = form.elements[field].value.trim();
   for (const field of ['genre', 'exclude_genre']) next[field] = tags(form.elements[field].value).join(', ');
   for (const field of ['year_from', 'year_to', 'bpm_from', 'bpm_to']) {
     if (form.elements[field].value) next[field] = Number(form.elements[field].value);
   }
-  if (next.year_from > next.year_to || next.bpm_from > next.bpm_to) {
+  for (const field of ['duration_from', 'duration_to']) {
+    const value = form.elements[field].value;
+    if (!value) continue;
+    const [first, seconds] = value.split(':').map(Number);
+    next[field] = seconds === undefined ? first : first * 60 + seconds;
+  }
+  if (next.duration_from > next.duration_to || next.year_from > next.year_to || next.bpm_from > next.bpm_to) {
     filterError('The end of each range must be at or above its start.');
     return;
   }
@@ -1025,6 +1094,12 @@ $('#select-page').onchange = event => {
   refreshSelectionCount();
 };
 $('#clear-selection').onclick = () => { selected.clear(); refreshSelectionCount(); };
+pageSizeSelect.onchange = event => {
+  clearTimeout(queryTimer);
+  pageSize = Number(event.target.value);
+  page = 0;
+  loadTracks();
+};
 $('#previous').onclick = () => { page = Math.max(0, page - 1); loadTracks(); };
 $('#next').onclick = () => { page++; loadTracks(); };
 $('#queue-all').onclick = () => action($('#queue-all'), async () => {

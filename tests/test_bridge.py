@@ -583,6 +583,47 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.state.db.get_track(1)['status'], 'pending')
                 self.assertEqual((await client.post('/api/tracks/1/retry')).status_code, 400)
 
+    async def test_library_column_filters_apply_across_pages_and_to_bulk_preparation(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db = app.state.db
+        songs = [Track(f'Straße % Mix {index}', ['Example Artist'], 'Älbum_One', 179500, genres=['House'])
+                 for index in range(205)]
+        other_songs = [
+            Track('Straße Missing Percent', ['Example Artist'], 'Älbum_One', 180000, genres=['House']),
+            Track('Straße % Wrong Album', ['Example Artist'], 'ÄlbumXOne', 180000, genres=['House']),
+            Track('Straße % Short', ['Example Artist'], 'Älbum_One', 179499, genres=['House']),
+            Track('Straße % Long', ['Example Artist'], 'Älbum_One', 180500, genres=['House']),
+            Track('Straße % Unknown Length', ['Example Artist'], 'Älbum_One', 0, genres=['House']),
+            Track('Straße % Other Artist', ['Guest'], 'Älbum_One', 180000, genres=['House']),
+            Track('Straße % Other Genre', ['Example Artist'], 'Älbum_One', 180000, genres=['Rock']),
+            Track('Straße % Collected', ['Example Artist'], 'Älbum_One', 180000, genres=['House']),
+        ]
+        playlist = db.import_playlist('Test', 'test', 'csv', songs + other_songs)
+        db.update(len(songs) + len(other_songs), status='downloaded')
+        db.import_playlist('Other', 'other', 'csv', [
+            Track('Straße % Outside', ['Example Artist'], 'Älbum_One', 180000, genres=['House']),
+        ])
+        scope = {'playlist_id': playlist['playlist_id'], 'title': 'STRASSE %', 'album': 'älbum_',
+                 'duration_from': 180, 'duration_to': 180, 'artist': 'Example Artist', 'genre': 'House', 'status': 'ready'}
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                         headers={'X-Local-Request': '1'}) as client:
+                for limit in (50, 100, 150, 200):
+                    result = (await client.get('/api/tracks', params=scope | {'limit': limit, 'compact': True})).json()
+                    self.assertEqual((result['total'], result['downloadable']), (205, 205))
+                    self.assertEqual([track['id'] for track in result['items']], list(range(1, limit + 1)))
+                result = (await client.get('/api/tracks', params=scope | {'limit': 200, 'offset': 200})).json()
+                self.assertEqual([track['id'] for track in result['items']], list(range(201, 206)))
+                invalid = await client.get('/api/tracks', params=scope | {'duration_to': 179})
+                self.assertEqual(invalid.status_code, 422)
+                selection = await client.post('/api/bulk/count', json=scope | {'track_ids': [1, 205, 206]})
+                self.assertEqual(selection.json(), {'downloadable': 2})
+                batch = await client.post('/api/bulk', json=scope)
+                self.assertEqual(batch.json()['total'], 205)
+                self.assertEqual(db.get_track(205)['status'], 'pending')
+                self.assertEqual(db.get_track(206)['status'], 'ready')
+
     async def test_selection_api_and_selected_downloads_respect_queue_capacity(self):
         from app.main import create_app
         app = create_app(self.config, start_worker=False)

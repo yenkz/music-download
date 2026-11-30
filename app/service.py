@@ -3,6 +3,7 @@ import logging
 import time
 import uuid
 
+from .config import DEFAULT_DOWNLOAD_SLOTS
 from .matching import rank_candidates
 from .slskd import SubmissionRejected, transfer_cancelled, transfer_status
 
@@ -11,8 +12,11 @@ log = logging.getLogger(__name__)
 
 
 class QueueService:
-    def __init__(self, db, slskd):
+    def __init__(self, db, slskd, *, download_slots=DEFAULT_DOWNLOAD_SLOTS):
         self.db, self.slskd = db, slskd
+        self.download_slots = download_slots
+        self.available_download_slots = download_slots
+        self.check_cleared_transfers = True
         self.jobs = set()
         self.auto_searches = set()
         self.submissions = set()
@@ -23,6 +27,7 @@ class QueueService:
 
     def start(self):
         self.db.recover_interrupted_searches()
+        self.available_download_slots = 0
         self.task = asyncio.create_task(self.run())
         self.sync_task = asyncio.create_task(self.reconcile())
 
@@ -37,6 +42,7 @@ class QueueService:
             try:
                 await self.sync()
             except Exception as exc:
+                self.available_download_slots = 0
                 self.last_error = str(exc)
                 log.warning('Transfer reconciliation failed: %s', type(exc).__name__)
             await asyncio.sleep(5)
@@ -54,9 +60,12 @@ class QueueService:
                 log.warning('Queue update failed: %s', type(exc).__name__)
             await asyncio.sleep(1)
 
+    def transfer_limit(self, settings):
+        return min(settings['max_inflight'], self.available_download_slots)
+
     def schedule(self, settings):
         workers = settings['search_workers']
-        capacity = settings['max_inflight'] - self.db.active_count() - len(self.auto_searches)
+        capacity = self.transfer_limit(settings) - self.db.active_count() - len(self.auto_searches)
         while capacity > 0 and len(self.submissions) < workers:
             approved = self.db.approval_next()
             if not approved:
@@ -115,7 +124,7 @@ class QueueService:
 
     def begin_submission(self, track, candidate, *, automatic=False):
         # Claim the slot and persist the UUID before sending a request.
-        return self.db.start_submission(track, candidate, str(uuid.uuid4()), self.db.settings()['max_inflight'], automatic=automatic)
+        return self.db.start_submission(track, candidate, str(uuid.uuid4()), self.transfer_limit(self.db.settings()), automatic=automatic)
 
     async def send(self, track):
         batch_id = track['batch_id']
@@ -163,11 +172,25 @@ class QueueService:
                 error='Batch exists in slskd but has no transfer yet. Check slskd for details.')
 
     async def sync(self):
-        active = self.db.active()
-        if not active:
-            return
-        transfers = await self.slskd.downloads()
+        timed_out = self.db.timed_out_transfers()
+        if self.check_cleared_transfers and timed_out:
+            transfers = await self.slskd.downloads(include_removed=True)
+        else:
+            transfers = await self.slskd.downloads()
         by_batch = {t.get('batchId'): t for t in transfers if t.get('batchId')}
+        # slskd 0.26.0 can continue a download after its enqueue timer expires.
+        for track in timed_out:
+            transfer = by_batch.get(track['batch_id'])
+            if transfer and (status := transfer_status(transfer)) != 'failed':
+                self.db.recover_timed_out_transfer(track, status, float(transfer.get('percentComplete') or 0))
+        self.check_cleared_transfers = False
+
+        active = self.db.active()
+        bridge_batches = {track['batch_id'] for track in active if track['batch_id']}
+        other_downloads = sum(t.get('batchId') not in bridge_batches and transfer_status(t) in ('queued', 'downloading')
+                              for t in transfers)
+        self.available_download_slots = max(0, self.download_slots - other_downloads)
+        settings = self.db.settings()
         for track in active:
             batch_id = track['batch_id']
             if batch_id in self.sending:
@@ -182,7 +205,8 @@ class QueueService:
             batch = await self.slskd.batch(batch_id)
             if batch is not None:
                 self.apply_batch(track, batch)
-            elif track['status'] == 'submitting' and track['selected'] and time.time() - track['updated_at'] > 90 and self.db.settings()['queue_running']:
+            elif (track['status'] == 'submitting' and track['selected'] and time.time() - track['updated_at'] > 90
+                  and settings['queue_running'] and self.db.active_count() <= self.transfer_limit(settings)):
                 # UUID conflict protection makes a repeat safe, even if the first response was lost.
                 await self.send(track)
             else:
