@@ -82,14 +82,16 @@ Reimporting a Spotify playlist or Liked Songs refreshes its membership. Local Sp
 ## Find and download music
 
 1. Select the playlist you imported. If you already have tagged copies in your [music folders](#music-folders-and-sharing), click **Scan local music** first. Matched files appear under **Collected**.
-2. Try a single track. Click **Find** on its row. When candidates are ready, click **Review**, check the filename, duration, and format, and click **Download** on the source you want.
+2. Try a single track. Click **Find** on its row to prioritize its search. When candidates are ready, click **Review**, check the filename, duration, and format, and click **Download** on the source you want. The bridge saves your choice and prioritizes it when a transfer slot opens.
 3. For a batch, use search or **Filters** to narrow the playlist. Click **Apply filters**. **Prepare** includes eligible tracks across all pages of that view. Check individual tracks first to limit preparation to your selection.
 4. Review the sources, then confirm. **Confirm as matches are found** approves strong matches while searches are still running. You can also wait for the full list and approve it after reviewing the sources. A confirmed transfer gets one fallback attempt when a fallback exists and the first attempt definitively fails.
-5. Check **Download batches** and its **Needs attention** filter for tracks that need review or have transfer errors. Completed files appear in your downloads folder. Open **Details** on the track for its linked filename.
+5. Use the queue counts to see what is waiting to search, approved, queued in slskd, downloading, or held for a transfer check. **Download batches → Needs attention** shows tracks that need review or have transfer errors. Completed files appear in your downloads folder. Open **Details** on a track for its linked filename.
 
 The default preference is FLAC first, then MP3 at 320 kbps. Change quality, search time, concurrency, or automatic approval for individual strong matches in **Preferences**. Matching uses the filenames and audio details reported by peers. Review source details when the exact recording or audio quality matters.
 
-**Pause queue** stops new searches and transfer submissions. Searches already in progress finish and slskd continues handling existing transfers.
+**Pause queue** stops new searches and transfer submissions. Searches already in progress finish, and slskd continues handling existing transfers. You can add searches and approve downloads while paused. Click **Resume queue** to start dispatching them.
+
+If a transfer is held, open **Inspect transfer** and click **Check transfer** to look for the existing download in slskd. The bridge keeps the original submission details for recovery. **Retry** is available once a failure is confirmed.
 
 ### Filters and duplicate tracks
 
@@ -119,7 +121,8 @@ The bundled renamer runs automatically and names completed files from their tags
 | Docker reports a missing or inaccessible mount | Check that the folders from `.env` exist and that Docker can access them. Run `make config` to validate the configuration. |
 | Searches stay queued | Check whether the queue is paused. Open slskd and check its Soulseek connection, or run `make logs SERVICE=slskd`. Check the credentials and disconnect any other client using the same account. |
 | A search finds no suitable file | Check the title and duration in the playlist, then review the quality and search time in **Preferences** and retry. Peer availability, bitrate, and file metadata can affect results. |
-| A confirmed download waits | Check **Download batches** and the slskd dashboard. Active or queued transfers use slots, and peers can have their own upload queues. |
+| An approved download waits | Check whether the queue is paused and use the queue counts to see which transfers occupy slots. The slskd dashboard shows whether a transfer is waiting for a peer’s upload capacity. |
+| A download is held for a transfer check | Use **Inspect transfer** to check the original source and refresh its status from slskd. Other approved files can use any available slots while the bridge checks it. |
 | Spotify returns 403 or rejects the redirect | Check the developer app owner’s Premium subscription, authorized users, playlist ownership, and the exact callback URI. CSV import works independently of the direct connection. |
 | A CSV won’t import | Extract it if necessary and save it as UTF-8 with a header row. The app accepts up to 100 files at once, with a 20 MB limit per file. |
 | Matching or downloads work for few peers | If your network permits it, check whether you can forward TCP 50300 from your router to the Docker host. [Soulseek connection FAQ](https://www.slsknet.org/news/faq-page) |
@@ -179,4 +182,4 @@ The command replaces `data/app/genre-catalog.sqlite3`, so pass all sources you w
 
 </details>
 
-Development and verification notes are in [AGENTS.md](AGENTS.md).
+Development and verification notes are in [AGENTS.md](AGENTS.md). Planned improvements and benchmarks are in [ROADMAP.md](ROADMAP.md).

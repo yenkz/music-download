@@ -133,7 +133,13 @@
       </section>
       <div id="applied-filters" class="applied-filters" aria-label="Applied filters" hidden></div>
       <p id="metadata-coverage" class="filter-note" role="status" hidden></p>
-      <div id="queue-note" class="queue-note" hidden></div>
+      <section id="queue-panel" class="queue-panel" aria-labelledby="queue-title" hidden>
+        <div class="queue-heading">
+          <div><h3 id="queue-title">Queue</h3><p id="queue-note" role="status" hidden></p></div>
+          <button id="pause-queue" class="button compact">Pause queue</button>
+        </div>
+        <div id="queue-stages" class="queue-stages" role="group" aria-label="Queue stages across the library" hidden></div>
+      </section>
       <div id="batch-banner" class="batch-banner" hidden>
         <div><strong id="batch-banner-name"></strong><p id="batch-banner-state" role="status"></p></div>
         <button id="open-batch" class="button compact">View batch</button>
@@ -160,7 +166,7 @@
         </table>
       </div>
       <div id="empty-state" class="empty-state"><div class="record"><span></span></div><h3>A collection starts with a playlist.</h3><p>Connect Spotify or drop an Exportify CSV above.<br>Tracks shared across playlists will be kept together.</p></div>
-      <div class="table-footer"><span id="table-count">0 tracks</span><div><button id="pause-queue" class="text-button">Pause queue</button><button id="previous" class="button compact" aria-label="Previous track page">←</button><button id="next" class="button compact" aria-label="Next track page">→</button></div></div>
+      <div class="table-footer"><span id="table-count">0 tracks</span><div><button id="previous" class="button compact" aria-label="Previous track page">←</button><button id="next" class="button compact" aria-label="Next track page">→</button></div></div>
     </section>
     <footer>Playlist metadata comes from Spotify or your CSVs. Transfers run through slskd. <span>Download only music you’re authorized to obtain.</span></footer>
   </main>
@@ -187,6 +193,18 @@
     <div id="bulk-matches" class="bulk-matches"></div>
     <div class="bulk-pagination"><span id="bulk-page-count"></span><button id="bulk-previous" class="button compact" aria-label="Previous batch page">←</button><button id="bulk-next" class="button compact" aria-label="Next batch page">→</button></div>
     <div class="dialog-actions bulk-actions"><button id="bulk-cancel" class="text-button">Cancel preparation</button><button id="bulk-confirm" class="button primary" disabled>Confirm downloads</button></div>
+  </dialog>
+  <dialog id="track-details-dialog" class="dialog" aria-labelledby="track-details-title">
+    <div class="dialog-heading"><div><h2 id="track-details-title">Track details</h2><p id="track-details-artist"></p></div><button class="close-dialog icon-button" aria-label="Close">×</button></div>
+    <p id="track-details-status" class="track-details-status" role="status"></p>
+    <p id="track-details-message" class="track-details-message"></p>
+    <div id="track-details-source" class="track-details-source" hidden></div>
+    <dl id="track-details-identifiers" class="track-details-identifiers" hidden></dl>
+    <p id="track-details-error" class="review-error" role="alert" hidden></p>
+    <div class="dialog-actions track-details-actions">
+      <a id="track-details-slskd" class="button compact" href="http://127.0.0.1:5030" target="_blank" rel="noreferrer" hidden>Open slskd ↗</a>
+      <button id="track-details-check" class="button primary compact" type="button" hidden>Check transfer</button>
+    </div>
   </dialog>
   <dialog id="browse-dialog" class="dialog"><div class="dialog-heading"><h2>Your Spotify playlists</h2><button class="close-dialog icon-button" aria-label="Close">×</button></div><div id="spotify-playlists"></div></dialog>
 </body></html>

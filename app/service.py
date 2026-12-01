@@ -13,18 +13,26 @@ from .slskd import (DOWNLOAD_INTERRUPTED, DOWNLOAD_REQUEST_LIMIT, REMOTE_ENQUEUE
 
 log = logging.getLogger(__name__)
 DOWNLOAD_BATCH_SIZE = 5
+INTERACTIVE_STREAK_LIMIT = 3
+SUBMISSION_REPLAY_DELAY = 90
 
 
 def track_transfer(track, transfers):
     selected = track['selected']
     if selected:
-        return next((transfer for transfer in transfers if transfer.get('filename') == selected['filename']), None)
+        return next((transfer for transfer in transfers
+                     if transfer.get('filename') == selected['filename']
+                     and all(transfer.get(key) in (None, selected.get(key)) for key in ('username', 'size'))), None)
     if len(transfers) == 1:
         return transfers[0]
 
 
 def transfer_source(transfer):
     return transfer.get('username'), transfer.get('filename'), transfer.get('size')
+
+
+def transfer_key(transfer):
+    return transfer.get('id') or (transfer.get('batchId'), transfer_source(transfer))
 
 
 def resumed_transfer(track, original, latest_by_source):
@@ -46,6 +54,13 @@ class QueueService:
         self.available_download_slots = download_slots
         self.check_cleared_transfers = True
         self.queue_changed = asyncio.Event()
+        self.transfer_changed = asyncio.Event()
+        self.transfer_check_lock = asyncio.Lock()
+        self.reconciling_transfers = False
+        self.dispatch_paused = False
+        self.uncertain_slots = set()
+        self.interactive_search_streak = 0
+        self.interactive_submission_streak = 0
         self.jobs = set()
         self.submissions = set()
         self.sending = {}
@@ -69,6 +84,7 @@ class QueueService:
 
     async def reconcile(self):
         while True:
+            self.transfer_changed.clear()
             try:
                 await self.sync()
             except Exception as exc:
@@ -81,7 +97,10 @@ class QueueService:
                     await asyncio.to_thread(link_completed_downloads, self.db, self.downloads_dir, self.completion_dir)
                 except Exception as exc:
                     log.warning('Could not link completed downloads: %s', type(exc).__name__)
-            await asyncio.sleep(5)
+            try:
+                await asyncio.wait_for(self.transfer_changed.wait(), 5)
+            except TimeoutError:
+                pass
 
     def wake(self):
         self.queue_changed.set()
@@ -103,31 +122,36 @@ class QueueService:
             self.queue_changed.clear()
             try:
                 settings = self.db.settings()
-                if settings['queue_running']:
+                if settings['queue_running'] and not self.dispatch_paused:
                     self.schedule(settings)
             except Exception as exc:
                 self.last_error = str(exc)
                 log.warning('Queue update failed: %s', type(exc).__name__)
 
     def transfer_limit(self, settings):
-        return min(settings['max_inflight'], self.available_download_slots)
+        return max(0, min(settings['max_inflight'], self.available_download_slots) - len(self.uncertain_slots))
 
     def schedule(self, settings):
-        capacity = self.transfer_limit(settings) - self.db.active_count()
+        if self.dispatch_paused:
+            return
+        capacity = 0 if self.reconciling_transfers else self.transfer_limit(settings) - self.db.active_count()
         while capacity > 0 and len(self.submissions) < DOWNLOAD_REQUEST_LIMIT:
-            approved = self.db.approval_group(min(DOWNLOAD_BATCH_SIZE, capacity), self.sending.values(), self.occupied_peers)
+            approved = self.db.approval_group(min(DOWNLOAD_BATCH_SIZE, capacity), self.sending.values(), self.occupied_peers,
+                prefer_interactive=self.interactive_submission_streak < INTERACTIVE_STREAK_LIMIT)
             if not approved:
                 break
             selections = [(track, track['selected']) for track in approved]
             started = self.db.start_submissions(selections, str(uuid.uuid4()), self.transfer_limit(settings))
             self.launch_submission(started)
+            self.interactive_submission_streak = self.interactive_submission_streak + 1 if started[0]['interactive'] else 0
             capacity -= len(started)
 
         while len(self.jobs) < settings['search_workers']:
-            track = self.db.claim_next()
+            track = self.db.claim_next(prefer_interactive=self.interactive_search_streak < INTERACTIVE_STREAK_LIMIT)
             if not track:
                 break
             self.start_job(self.jobs, self.process(track))
+            self.interactive_search_streak = self.interactive_search_streak + 1 if track['interactive'] else 0
 
     async def process(self, track):
         try:
@@ -154,19 +178,10 @@ class QueueService:
         except Exception as exc:
             self.db.finish_search(track['id'], status='failed', error=str(exc))
 
-    async def submit(self, track_id, candidate_index):
-        track = self.db.get_track(track_id)
-        if not track or track['status'] != 'review':
-            raise ValueError('This track is no longer awaiting review.')
-        if not 0 <= candidate_index < len(track['candidates']):
-            raise ValueError('Invalid candidate index.')
-        started = self.begin_submission(track, track['candidates'][candidate_index])
-        await self.launch_submission([started])
-        return self.db.get_track(track_id)
-
-    def begin_submission(self, track, candidate):
-        # Claim the slot and persist the UUID before sending a request.
-        return self.db.start_submissions([(track, candidate)], str(uuid.uuid4()), self.transfer_limit(self.db.settings()))[0]
+    async def submit(self, track_id, candidate_index, revision):
+        track = self.db.approve_candidate(track_id, candidate_index, revision)
+        self.wake()
+        return track
 
     def launch_submission(self, tracks):
         batch_id = tracks[0]['batch_id']
@@ -186,23 +201,30 @@ class QueueService:
                 self.fail_transfer(track, str(exc), use_fallback=exc.allow_fallback)
         except Exception as exc:
             for track in tracks:
-                self.db.update(track['id'], active_batch=batch_id,
-                    error=f'Submission unconfirmed: {exc}. Reconciliation will check the same batch ID.')
+                self.hold_transfer(track, 'submission', f'Submission unconfirmed: {exc}. Checking the original batch.')
+
+    def hold_transfer(self, track, reason, message):
+        self.db.hold_transfer(track, reason, message)
+        if track['batch_id'] in self.sending:
+            # Refresh daemon accounting before releasing the slot reserved for this request.
+            self.uncertain_slots.add(track['id'])
+            self.transfer_changed.set()
 
     def fail_transfer(self, track, message, *, use_fallback):
         fallback = track['bulk_fallback']
         if REMOTE_ENQUEUE_TIMEOUT.casefold() in message.casefold():
             # slskd 0.26.0 can report an enqueue timeout while the download is still alive.
-            self.db.update(track['id'], active_batch=track['batch_id'], status='failed',
-                error=f'{message}. slskd may still finish this transfer. Check it before retrying.')
+            self.hold_transfer(track, 'enqueue_timeout', f'{message}. slskd may still finish this transfer.')
         elif message == DOWNLOAD_INTERRUPTED:
             self.check_cleared_transfers = True
-            self.db.update(track['id'], active_batch=track['batch_id'], status='failed', error=message)
+            self.hold_transfer(track, 'interrupted', message)
         elif use_fallback and fallback and track['selected'] == track['bulk_best']:
             self.db.update(track['id'], active_batch=track['batch_id'], status='approved', selected=fallback,
-                batch_id=None, progress=0, error=None, bulk_warning=f'Best source failed. Using the confirmed fallback. {message}')
+                batch_id=None, active_transfer_id=None, hold_reason=None, progress=0, error=None,
+                bulk_warning=f'Best source failed. Using the confirmed fallback. {message}')
         else:
-            self.db.update(track['id'], active_batch=track['batch_id'], status='failed', error=message)
+            self.db.update(track['id'], active_batch=track['batch_id'], status='failed', error=message,
+                hold_reason=None, active_transfer_id=None, interactive=0)
 
     def apply_transfer(self, track, transfer):
         status = transfer_status(transfer)
@@ -210,117 +232,212 @@ class QueueService:
             self.fail_transfer(track, transfer.get('exception') or 'Transfer failed.', use_fallback=not transfer_cancelled(transfer))
         else:
             progress = float(transfer.get('percentComplete') or 0)
+            identity = transfer.get('id')
             if status in ('queued', 'downloading') and track['selected']:
                 self.occupied_peers.add(track['selected']['username'])
-            if (status, progress, None) != (track['status'], track['progress'], track['error']):
+            if (status, progress, None, identity) != (track['status'], track['progress'], track['error'], track['active_transfer_id']):
+                settled = {'bulk_warning': None} if track['status'] == 'held' and status == 'downloaded' else {}
                 self.db.update(track['id'], active_batch=track['batch_id'], status=status, progress=progress, error=None,
-                    download_transfer_id=transfer.get('id') if status == 'downloaded' else None)
+                    hold_reason=None, active_transfer_id=identity, interactive=0,
+                    download_transfer_id=identity if status == 'downloaded' else None, **settled)
 
-    def apply_batch(self, track, batch):
+    def apply_batch(self, track, batch, *, owners=None):
         if batch is None:
+            self.hold_transfer(track, 'submission', 'Submission unconfirmed. Checking the original batch.')
             return
         filename = (track['selected'] or {}).get('filename')
         failure = next((item.get('message') or 'Enqueue failed' for item in batch.get('failures', [])
                         if item.get('filename') == filename), None)
         if failure:
             if 'already in progress' in failure.casefold():
-                self.db.update(track['id'], active_batch=track['batch_id'],
-                    error='This file is already transferring in slskd. Check the existing transfer.')
+                self.hold_transfer(track, 'conflict', 'This file is already transferring in slskd. Checking the existing transfer.')
             else:
                 self.fail_transfer(track, failure, use_fallback=True)
         elif transfer := track_transfer(track, batch.get('transfers', [])):
+            if owners is not None:
+                identity = transfer_key(transfer)
+                if owners.get(identity, track['id']) != track['id']:
+                    self.hold_transfer(track, 'conflict', 'This transfer is already tracked by the bridge.')
+                    return
+                owners[identity] = track['id']
             self.apply_transfer(track, transfer)
-        elif not track['error']:
-            self.db.update(track['id'], active_batch=track['batch_id'],
-                error='Batch exists in slskd but this file has no transfer yet. Check slskd for details.')
+            return transfer
+        elif track['hold_reason'] not in ('conflict', 'interrupted', 'enqueue_timeout'):
+            self.hold_transfer(track, 'missing', 'The batch exists in slskd but this file has no transfer record.')
 
-    async def sync(self):
-        timed_out = self.db.timed_out_transfers()
-        interrupted = self.db.interrupted_transfers()
-        include_removed = self.check_cleared_transfers and bool(timed_out or interrupted or self.db.active_count())
+    async def recheck(self, track_id):
+        track = self.db.get_track(track_id)
+        if track is None:
+            raise ValueError('Track not found.')
+        if track['status'] == 'held':
+            try:
+                await self.sync(check_track_id=track_id)
+            except Exception as exc:
+                log.warning('Transfer check failed: %s', type(exc).__name__)
+                raise ValueError('Could not check the existing transfer. Check the slskd connection and try again.') from exc
+        return self.db.get_track(track_id)
+
+    async def sync(self, *, check_track_id=None):
+        async with self.transfer_check_lock:
+            self.reconciling_transfers = True
+            try:
+                check_error = await self.sync_transfers(check_track_id)
+            except Exception:
+                self.available_download_slots = 0
+                raise
+            finally:
+                self.reconciling_transfers = False
+                self.wake()
+            if check_error:
+                raise check_error
+
+    async def sync_transfers(self, check_track_id):
+        reserved = self.uncertain_slots.copy()
+        tracks = self.db.transfer_tracks()
+        include_removed = check_track_id is not None or (self.check_cleared_transfers and bool(tracks))
         if include_removed:
             transfers = await self.slskd.downloads(include_removed=True)
         else:
             transfers = await self.slskd.downloads()
             unbatched = {transfer_source(t) for t in transfers if not t.get('batchId')}
-            if any(transfer_source(track['selected'] or {}) in unbatched for track in self.db.active() + interrupted):
+            current_ids = {transfer.get('id') for transfer in transfers if transfer.get('id')}
+            if any(track['selected'] and transfer_source(track['selected']) in unbatched
+                   and track['active_transfer_id'] not in current_ids for track in tracks):
                 transfers = await self.slskd.downloads(include_removed=True)
 
         self.check_cleared_transfers = False
         by_batch = defaultdict(list)
+        by_id = {}
         latest_by_source = {}
+        active_by_source = defaultdict(list)
+        active_transfers = []
         for transfer in transfers:
             by_batch[transfer.get('batchId')].append(transfer)
+            identity = transfer.get('id')
+            if identity:
+                by_id[identity] = transfer
             source = transfer_source(transfer)
             requested = transfer.get('requestedAt')
             if requested and (source not in latest_by_source or requested > latest_by_source[source]['requestedAt']):
                 latest_by_source[source] = transfer
+            if transfer_status(transfer) in ('queued', 'downloading'):
+                active_transfers.append(transfer)
+                active_by_source[source].append(transfer)
 
-        for track in interrupted:
-            original = track_transfer(track, by_batch.get(track['batch_id'], []))
-            transfer = resumed_transfer(track, original, latest_by_source)
-            if transfer and (status := transfer_status(transfer)) != 'failed':
-                self.db.recover_failed_transfer(track, status, float(transfer.get('percentComplete') or 0),
-                    download_transfer_id=transfer.get('id') if status == 'downloaded' else None)
-        for track in timed_out:
-            transfer = track_transfer(track, by_batch.get(track['batch_id'], []))
-            if transfer and (status := transfer_status(transfer)) != 'failed':
-                self.db.recover_failed_transfer(track, status, float(transfer.get('percentComplete') or 0),
-                    download_transfer_id=transfer.get('id') if status == 'downloaded' else None)
-
-        bridge_files = set()
+        matched = {}
+        owners = {track['active_transfer_id']: track['id'] for track in tracks if track['active_transfer_id']}
         missing = defaultdict(list)
-        for track in self.db.active():
+        conflicts = []
+        for track in tracks:
             batch_id = track['batch_id']
-            transfer = track_transfer(track, by_batch.get(batch_id, [])) if batch_id else None
-            transfer = resumed_transfer(track, transfer, latest_by_source) or transfer
-            if transfer:
-                bridge_files.add((transfer.get('batchId'), transfer_source(transfer)))
-            if batch_id in self.sending:
-                continue
             if not batch_id:
-                # Crash between claim and saving UUID: no network request was sent.
-                self.db.update(track['id'], status='review', error='Interrupted before submission; choose a match again.')
+                self.db.update(track['id'], status='review', hold_reason=None,
+                               error='Interrupted before submission. Choose a match again.')
                 continue
-            if transfer:
+            transfer = by_id.get(track['active_transfer_id']) or track_transfer(track, by_batch.get(batch_id, []))
+            resumed = resumed_transfer(track, transfer, latest_by_source)
+            if resumed and owners.get(transfer_key(resumed), track['id']) == track['id']:
+                transfer = resumed
+            if transfer and owners.get(transfer_key(transfer), track['id']) == track['id']:
+                owners[transfer_key(transfer)] = track['id']
+                matched[track['id']] = transfer
+                if batch_id not in self.sending:
+                    self.apply_transfer(track, transfer)
+            elif batch_id not in self.sending:
+                if track['hold_reason'] == 'conflict':
+                    conflicts.append(track)
+                else:
+                    missing[batch_id].append(track)
+
+        # A duplicate enqueue has no transfer record under our UUID. Require one
+        # unclaimed active transfer with the same peer, complete path, and size.
+        for track in conflicts:
+            source = transfer_source(track['selected'] or {})
+            candidates = active_by_source[source] if all(source) else []
+            if len(candidates) == 1 and candidates[0].get('id') and transfer_key(candidates[0]) not in owners:
+                transfer = candidates[0]
+                owners[transfer_key(transfer)] = track['id']
+                matched[track['id']] = transfer
                 self.apply_transfer(track, transfer)
             else:
-                missing[batch_id].append(track)
-        active_transfers = [t for t in transfers if transfer_status(t) in ('queued', 'downloading')]
-        self.occupied_peers = {t['username'] for t in active_transfers if t.get('username')}
-        other_downloads = sum((t.get('batchId'), transfer_source(t)) not in bridge_files for t in active_transfers)
-        self.available_download_slots = max(0, self.download_slots - other_downloads)
-        self.wake()
+                missing[track['batch_id']].append(track)
+
+        # An unresolved hold remains visible in daemon listings. Query its
+        # individual batch only to check it on request or verify a possible replay.
+        settings = self.db.settings()
+        can_replay = check_track_id is None and settings['queue_running'] and not self.dispatch_paused
+        if check_track_id is not None:
+            missing = {batch_id: group for batch_id, group in missing.items()
+                       if any(track['id'] == check_track_id for track in group)}
+        else:
+            missing = {batch_id: group for batch_id, group in missing.items()
+                       if any(track['status'] != 'held' for track in group)
+                       or (can_replay and self.is_replayable(group, active_by_source))}
 
         lookups = asyncio.Semaphore(4)
 
-        async def reconcile_batch(batch_id, tracks):
+        async def find_batch(batch_id):
             async with lookups:
-                batch = await self.slskd.batch(batch_id)
-            if batch_id in self.sending:
-                return
-            if batch is not None:
-                for track in tracks:
-                    self.apply_batch(track, batch)
-                return
-            settings = self.db.settings()
-            retryable = batch_id not in by_batch and all(
-                track['status'] == 'submitting' and track['selected'] and time.time() - track['updated_at'] > 90
-                for track in tracks)
-            if retryable and settings['queue_running'] and self.db.active_count() <= self.transfer_limit(settings):
-                if len(self.submissions) < DOWNLOAD_REQUEST_LIMIT and tracks[0]['selected']['username'] not in self.sending.values():
-                    # The same UUID makes a repeat safe even when the first response was lost.
-                    self.launch_submission(tracks)
-                return
-            for track in tracks:
-                if not track['error']:
-                    self.db.update(track['id'], active_batch=batch_id,
-                        error='Transfer not found in slskd history; held to prevent a duplicate. Check slskd before retrying.')
+                return await self.slskd.batch(batch_id)
 
-        results = await asyncio.gather(*(reconcile_batch(batch_id, tracks) for batch_id, tracks in missing.items()),
-                                       return_exceptions=True)
-        for result in results:
-            if isinstance(result, Exception):
-                raise result
-        self.wake()
+        retries = []
+        check_error = None
+        results = await asyncio.gather(*(find_batch(batch_id) for batch_id in missing), return_exceptions=True)
+        for (batch_id, group), batch in zip(missing.items(), results, strict=True):
+            if batch_id in self.sending:
+                continue
+            lookup_failed = isinstance(batch, Exception)
+            if lookup_failed:
+                if any(track['id'] == check_track_id for track in group):
+                    check_error = batch
+            elif batch is not None:
+                for track in group:
+                    transfer = self.apply_batch(track, batch, owners=owners)
+                    if transfer:
+                        matched[track['id']] = transfer
+                continue
+            for track in group:
+                if track['status'] == 'submitting':
+                    self.hold_transfer(track, 'submission', 'Submission unconfirmed. Checking the original batch.')
+                elif track['status'] != 'held':
+                    self.hold_transfer(track, 'missing', 'The transfer is missing from slskd history. Check the existing transfer.')
+            if can_replay and not lookup_failed and batch_id not in by_batch:
+                retries.append((batch_id, group))
+
+        # Count each daemon transfer once. Held records consume no capacity
+        # unless a current download is independently visible in this snapshot.
+        active_ids = self.db.active_ids()
+        bridge_files = {transfer_key(transfer) for track_id, transfer in matched.items() if track_id in active_ids}
+        self.occupied_peers = {t['username'] for t in active_transfers if t.get('username')}
+        other_downloads = sum(transfer_key(transfer) not in bridge_files for transfer in active_transfers)
+        self.available_download_slots = max(0, self.download_slots - other_downloads)
+        self.uncertain_slots.difference_update(reserved)
         self.last_error = None
+
+        settings = self.db.settings()
+        if settings['queue_running'] and not self.dispatch_paused:
+            for batch_id, group in retries:
+                if len(self.submissions) >= DOWNLOAD_REQUEST_LIMIT:
+                    break
+                self.replay_submission(batch_id, group, settings, active_by_source)
+        return check_error
+
+    @staticmethod
+    def is_replayable(tracks, active_by_source):
+        now = time.time()
+        return all(track['status'] == 'held' and track['hold_reason'] == 'submission'
+                   and not track['submission_replays'] and track['submission_size'] == len(tracks)
+                   and track['selected'] and not active_by_source.get(transfer_source(track['selected']))
+                   and now - track['updated_at'] > SUBMISSION_REPLAY_DELAY for track in tracks)
+
+    def replay_submission(self, batch_id, group, settings, active_by_source):
+        tracks = [self.db.get_track(track['id']) for track in sorted(group, key=lambda track: track['id'])]
+        if not all(track and track['batch_id'] == batch_id for track in tracks) or not self.is_replayable(tracks, active_by_source):
+            return
+        peer = tracks[0]['selected']['username']
+        limit = self.transfer_limit(settings)
+        if peer not in self.sending.values() and self.db.active_count() + len(tracks) <= limit:
+            # A replay uses the original complete group and UUID, at most once.
+            selections = [(track, track['selected']) for track in tracks]
+            started = self.db.start_submissions(selections, batch_id, limit, replay=True)
+            self.launch_submission(started)

@@ -66,6 +66,7 @@ class PlaylistInput(BaseModel):
 
 class CandidateInput(BaseModel):
     index: int = Field(ge=0, le=29)
+    revision: str = Field(pattern=r'^[a-f0-9]{64}$')
 
 
 class SpotifyConnection(BaseModel):
@@ -315,25 +316,27 @@ def create_app(config=None, start_worker=True):
 
     @app.post('/api/queue/pause')
     async def pause():
-        db.set_settings({'queue_running': False})
+        db.set_settings({'queue_running': False, 'queue_paused': True})
         return {'ok': True}
 
     @app.post('/api/queue/resume')
     async def resume():
-        db.set_settings({'queue_running': True})
+        db.set_settings({'queue_running': True, 'queue_paused': False})
         service.wake()
         return {'ok': True}
 
-    @app.post('/api/tracks/{track_id}/download')
-    async def download(track_id: int, body: CandidateInput):
-        return await service.submit(track_id, body.index)
+    @app.post('/api/tracks/{track_id}/download', status_code=202)
+    async def download(track_id: PositiveInt, body: CandidateInput):
+        return await service.submit(track_id, body.index, body.revision)
+
+    @app.post('/api/tracks/{track_id}/reconcile')
+    async def reconcile_transfer(track_id: PositiveInt):
+        return await service.recheck(track_id)
 
     @app.post('/api/tracks/{track_id}/retry')
-    async def retry(track_id: int):
-        if not db.claim(track_id, ['ready', 'not_found', 'failed', 'review', 'skipped'], 'pending'):
-            raise ValueError('This track is already searching, queued, or collected.')
-        db.update(track_id, error=None, batch_id=None, selected=None, progress=0, bulk_best=None, bulk_fallback=None, bulk_warning=None)
-        db.set_settings({'queue_running': True})
+    async def retry(track_id: PositiveInt):
+        if not db.request_search(track_id):
+            raise ValueError('This track is already prioritized, searching, transferring, held for a transfer check, or collected.')
         service.wake()
         return {'ok': True}
 
@@ -349,14 +352,12 @@ def create_app(config=None, start_worker=True):
             raise ValueError('A library scan is already running.')
         async with scan_lock:
             # Prevent a local match from racing with a new search claim.
-            was_running = db.settings()['queue_running']
-            db.set_settings({'queue_running': False})
+            service.dispatch_paused = True
             try:
                 return await asyncio.to_thread(scan_library, db, config.music_dirs)
             finally:
-                if was_running:
-                    db.set_settings({'queue_running': True})
-                    service.wake()
+                service.dispatch_paused = False
+                service.wake()
 
     app.mount('/static', StaticFiles(directory=STATIC), name='static')
     return app

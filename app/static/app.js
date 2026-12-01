@@ -9,8 +9,9 @@ const bulkPageSize = 20;
 const defaults = {title: '', album: '', artist: '', genre: '', exclude_genre: '', status: '',
   keep_unknown_genre: true, keep_unknown_bpm: true};
 const labels = {ready: 'Ready', pending: 'Waiting to search', searching: 'Searching', review: 'Review matches',
-  not_found: 'Not found', approved: 'Approved', submitting: 'Confirming transfer', queued: 'Queued',
-  downloading: 'Downloading', downloaded: 'Collected', failed: 'Failed', skipped: 'Skipped'};
+  not_found: 'Not found', approved: 'Waiting to download', submitting: 'Submitting', queued: 'Queued in slskd',
+  downloading: 'Downloading', held: 'Checking transfer', downloaded: 'Collected', failed: 'Failed', skipped: 'Skipped'};
+const queueStages = ['pending', 'searching', 'approved', 'submitting', 'queued', 'downloading', 'held'];
 
 let overview, library, playlist = null, criteria = {...defaults};
 let page = 0, renderedPage = 0, pageSize = Number(pageSizeSelect.value), renderedPageSize = pageSize;
@@ -19,6 +20,7 @@ let draftArtists = [], queryTimer, artistTimer, toastTimer;
 let artistChoices = [];
 let refreshInProgress = false, loadingTracks = false, likedRequested = false, slskdConnected;
 let bulkId, bulkPage = 0, bulkPlan, bulkRequest = 0;
+let detailsRequest = 0;
 const selected = new Set();
 const working = new Set();
 const rowVersions = new WeakMap();
@@ -184,6 +186,7 @@ function renderViewHeading() {
     tab.classList.toggle('active', active);
     tab.setAttribute('aria-pressed', String(active));
   }
+  renderQueueStages();
 }
 
 function renderSpotify(spotify, current = spotify.liked_songs_import) {
@@ -217,7 +220,7 @@ function renderOverview() {
   setText('#stat-total', number(overview.total));
   setText('#library-count', number(overview.total));
   setText('#stat-downloaded', number(c.downloaded));
-  setText('#stat-queued', number(['pending', 'searching', 'approved', 'submitting', 'queued', 'downloading'].reduce((sum, key) => sum + (c[key] || 0), 0)));
+  setText('#stat-queued', number(queueStages.reduce((sum, key) => sum + (c[key] || 0), 0)));
   setText('#stat-duplicates', number(overview.duplicates_saved));
   setText('#playlist-count', number(overview.playlists.length));
   setText('#review-count', number(c.review));
@@ -229,19 +232,42 @@ function renderOverview() {
   $('#view-bulk').hidden = !overview.bulk_batches.length;
 }
 
+function renderQueueStages() {
+  const stages = $('#queue-stages');
+  const items = queueStages.filter(id => overview?.counts[id] || (playlist === null && criteria.status === id))
+    .map(id => ({id, count: overview?.counts[id] || 0}));
+  const buttons = renderList(stages, items, ({id}) => {
+    const button = node('button', 'queue-stage');
+    button.append(node('strong'), node('span', '', labels[id]));
+    button.onclick = () => {
+      selectPlaylist(null);
+      criteria.status = id;
+      applyViewChange();
+    };
+    return button;
+  }, item => item.id);
+  buttons.forEach((button, index) => {
+    const {id, count: total} = items[index];
+    const value = number(total);
+    if (button.firstChild.textContent !== value) button.firstChild.textContent = value;
+    button.setAttribute('aria-pressed', String(playlist === null && criteria.status === id));
+  });
+  stages.hidden = !items.length;
+}
+
 function renderQueueNote() {
   const note = $('#queue-note');
-  const c = overview?.counts || {};
-  const hasWork = c.pending || c.searching || c.approved;
   const importState = overview?.spotify.liked_songs_import;
   const genreJob = overview?.genre_jobs?.[playlist];
-  let message = overview?.queue_error ? `Queue status · ${overview.queue_error}` : '';
-  if (hasWork && !overview.settings.queue_running) message = 'Queue paused.';
-  if (slskdConnected === false) message = 'Soulseek is offline. Reconnect slskd to resume searching and transfers.';
+  const paused = overview?.settings.queue_paused;
+  const messages = [];
+  if (paused) messages.push('Queue paused. New searches and downloads will wait until you resume.');
+  if (slskdConnected === false) messages.push('Soulseek is offline. Searches and new transfers will wait for a connection.');
+  if (overview?.queue_error) messages.push(overview.queue_error);
   if (importState?.phase === 'enriching' && importState.result?.playlist_id === playlist) {
-    message = [message, 'Checking available genre and BPM metadata…'].filter(Boolean).join(' ');
+    messages.push('Checking available genre and BPM metadata…');
   } else if (importState?.warning && importState.result?.playlist_id === playlist) {
-    message = [message, importState.warning].filter(Boolean).join(' ');
+    messages.push(importState.warning);
   }
   if (genreJob) {
     let lookup = '';
@@ -249,12 +275,13 @@ function renderQueueNote() {
     if (genreJob.phase === 'complete') {
       lookup = genreJob.updated ? `Catalog metadata added to ${count(genreJob.updated, 'track')}.` : 'Genre lookup finished.';
     }
-    message = [message, lookup, genreJob.warning].filter(Boolean).join(' ');
+    messages.push(lookup, genreJob.warning);
   }
+  const message = messages.filter(Boolean).join(' ');
   setText('#queue-note', message);
   note.hidden = !message;
-  setText('#pause-queue', overview?.settings.queue_running ? 'Pause queue' : 'Resume queue');
-  $('#pause-queue').hidden = !hasWork;
+  setText('#pause-queue', paused ? 'Resume queue' : 'Pause queue');
+  $('#queue-panel').hidden = !overview;
 }
 
 async function refresh() {
@@ -340,6 +367,12 @@ function renderTracks(tracks) {
   updateViewControls();
 }
 
+function statusLabel(track) {
+  if (track.interactive && track.status === 'pending') return 'Priority search queued';
+  if (track.interactive && track.status === 'approved') return 'Priority download queued';
+  return labels[track.status] || track.status;
+}
+
 function trackRow(track) {
   const row = node('tr');
   row.dataset.trackId = track.id;
@@ -371,7 +404,7 @@ function trackRow(track) {
   body.append(node('span', 'track-art', '♫'), identity);
   trackCell.append(body);
   const state = node('td');
-  const badge = node('span', `status ${track.status}`, labels[track.status] || track.status);
+  const badge = node('span', `status ${track.status}`, statusLabel(track));
   badge.title = trackMessage(track);
   state.append(badge);
   if (track.status === 'downloading') {
@@ -386,22 +419,33 @@ function trackRow(track) {
     const review = node('button', 'row-button', 'Review');
     review.onclick = () => action(review, () => openTrackMatches(track.id));
     actions.append(review);
-  } else if (['ready', 'not_found', 'failed', 'skipped'].includes(track.status)) {
-    const retry = node('button', 'row-button', track.status === 'ready' ? 'Find' : 'Retry');
-    retry.onclick = () => action(retry, async () => {
-      await api(`tracks/${track.id}/retry`, 'POST');
-      await refresh();
-    });
+  } else if (track.status === 'held') {
+    const inspect = node('button', 'row-button', 'Inspect');
+    inspect.setAttribute('aria-label', 'Inspect transfer');
+    inspect.title = 'Inspect transfer';
+    inspect.onclick = () => action(inspect, () => openTrackDetails(track.id));
+    actions.append(inspect);
+  } else if (['ready', 'not_found', 'failed', 'skipped'].includes(track.status) ||
+      (track.status === 'pending' && !track.interactive)) {
+    const label = {ready: 'Find', pending: 'Prioritize'}[track.status] || 'Retry';
+    const retry = node('button', 'row-button', label);
+    retry.onclick = () => action(retry, () => searchTrack(track.id));
     actions.append(retry);
   }
-  if (badge.title) {
+  if (badge.title && track.status !== 'held') {
     const details = node('button', 'text-button details-button', 'Details');
-    details.onclick = () => toast(badge.title, Boolean(track.error));
+    details.onclick = () => action(details, () => openTrackDetails(track.id));
     actions.append(details);
   }
   row.append(checkCell, node('td', 'track-number', ''), trackCell, node('td', 'album-cell', track.album || '—'),
     node('td', 'genre-cell', track.genres?.join(', ') || '—'), node('td', 'length-cell', formatTime(track.duration_ms)), state, actions);
   return row;
+}
+
+async function searchTrack(id) {
+  await api(`tracks/${id}/retry`, 'POST');
+  toast(overview?.settings.queue_paused ? 'Priority search queued. Resume the queue to start it.' : 'Priority search queued.');
+  await refresh();
 }
 
 function updateViewControls() {
@@ -693,9 +737,10 @@ function showMatches(track) {
     const item = node('div', 'match-item');
     const download = node('button', 'button primary', 'Download');
     download.onclick = () => action(download, async () => {
-      const result = await api(`tracks/${track.id}/download`, 'POST', {index});
+      await api(`tracks/${track.id}/download`, 'POST', {index, revision: track.candidate_revision});
       $('#matches-dialog').close();
-      toast(result.error || 'Download sent to slskd.', result.status === 'failed');
+      toast(overview?.settings.queue_paused ? 'Download approved. Resume the queue to start it.'
+        : 'Download approved. It will start when a slot is available.');
       await refresh();
     }, message => { feedback.textContent = message; });
     item.append(matchDetails(candidate), download);
@@ -717,6 +762,58 @@ async function openTrackMatches(id) {
   showMatches(track);
 }
 
+function renderTrackDetails(track) {
+  const dialog = $('#track-details-dialog');
+  dialog.dataset.trackId = String(track.id);
+  setText('#track-details-title', track.title);
+  setText('#track-details-artist', track.artist);
+  setText('#track-details-status', statusLabel(track));
+  const message = trackMessage({...track, local_filename: track.local_path?.split('/').pop()});
+  setText('#track-details-message', message);
+  $('#track-details-message').hidden = !message;
+  const source = $('#track-details-source');
+  source.replaceChildren(...(track.selected ? [node('h3', '', 'Selected file'), matchDetails(track.selected)] : []));
+  source.hidden = !track.selected;
+  const identifiers = $('#track-details-identifiers');
+  const entries = [['Batch ID', track.batch_id], ['Transfer ID', track.active_transfer_id || track.download_transfer_id]]
+    .filter(([, value]) => value);
+  identifiers.replaceChildren(...entries.flatMap(([label, value]) => [node('dt', '', label), node('dd', '', value)]));
+  identifiers.hidden = !entries.length;
+  const held = track.status === 'held';
+  $('#track-details-slskd').hidden = !held;
+  const check = $('#track-details-check');
+  check.hidden = !held;
+  check.onclick = () => action(check, async () => {
+    setTrackDetailsError();
+    const updated = await api(`tracks/${track.id}/reconcile`, 'POST');
+    if (dialog.open && dialog.dataset.trackId === String(track.id)) {
+      renderTrackDetails(updated);
+      setText('#track-details-status', updated.status === 'held' ? 'Transfer checked · Still waiting for confirmation'
+        : `Transfer checked · ${statusLabel(updated)}`);
+      if (updated.status !== 'held') $('#track-details-dialog .close-dialog').focus();
+    }
+    await refresh();
+  }, message => {
+    if (dialog.open && dialog.dataset.trackId === String(track.id)) setTrackDetailsError(message);
+  });
+  $('.track-details-actions').hidden = !held;
+}
+
+function setTrackDetailsError(message = '') {
+  setText('#track-details-error', message);
+  $('#track-details-error').hidden = !message;
+}
+
+async function openTrackDetails(id) {
+  const request = ++detailsRequest;
+  const track = await api(`tracks/${id}`);
+  if (request !== detailsRequest) return;
+  setTrackDetailsError();
+  renderTrackDetails(track);
+  const dialog = $('#track-details-dialog');
+  if (!dialog.open) dialog.showModal();
+}
+
 function renderBulkSwitch() {
   const batches = overview?.bulk_batches || [];
   const select = $('#bulk-switch');
@@ -730,12 +827,18 @@ function renderBulkSwitch() {
 }
 
 function batchSummary(plan) {
+  const search = [[plan.queued_searches, 'waiting to search'], [plan.active_searches, 'searching']];
   if (plan.confirmed_count === null) {
     const summary = [`${number(plan.total - plan.searching)} of ${count(plan.total, 'track')} searched`];
     if (plan.ready) summary.push(`${number(plan.ready)} ready`);
+    for (const [total, label] of search) {
+      if (total) summary.push(`${number(total)} ${label}`);
+    }
     return summary.join(' · ');
   }
-  const summary = [[plan.searching, 'to search'], [plan.transferring, 'queued or transferring'], [plan.collected, 'collected']];
+  const summary = [...search, [plan.approved, 'waiting to download'], [plan.submitting, 'submitting'],
+    [plan.queued, 'queued in slskd'], [plan.downloading, 'downloading'], [plan.held, 'checking transfers'],
+    [plan.collected, 'collected']];
   return summary.filter(([n]) => n).map(([n, label]) => `${number(n)} ${label}`).join(' · ') || 'Batch finished';
 }
 
@@ -769,7 +872,7 @@ function bulkTrack(track, previous) {
   const identity = node('div', 'bulk-track-heading');
   const title = node('div', 'bulk-identity');
   title.append(node('strong', '', track.title), node('p', '', track.artist));
-  const state = track.status === 'review' ? (track.bulk_best ? 'Ready' : 'Uncertain') : labels[track.status];
+  const state = track.status === 'review' ? (track.bulk_best ? 'Ready' : 'Uncertain') : statusLabel(track);
   identity.append(title, node('span', `status ${track.status}`, state));
   row.append(identity);
   if (track.bulk_best || track.selected) {
@@ -784,6 +887,18 @@ function bulkTrack(track, previous) {
     const review = node('button', 'text-button', 'Review file choices');
     review.onclick = () => action(review, () => openTrackMatches(track.id), setBulkError);
     row.append(review);
+  } else if (track.status === 'held') {
+    const inspect = node('button', 'text-button', 'Inspect transfer');
+    inspect.onclick = () => action(inspect, () => openTrackDetails(track.id), setBulkError);
+    row.append(inspect);
+  } else if (track.status === 'pending' && !track.interactive) {
+    const prioritize = node('button', 'text-button', 'Prioritize search');
+    prioritize.onclick = () => action(prioritize, () => searchTrack(track.id), setBulkError);
+    row.append(prioritize);
+  } else if (['not_found', 'failed'].includes(track.status)) {
+    const retry = node('button', 'text-button', 'Retry search');
+    retry.onclick = () => action(retry, () => searchTrack(track.id), setBulkError);
+    row.append(retry);
   }
   if (previous) {
     const sources = [...previous.querySelectorAll('details')];
@@ -812,8 +927,9 @@ function renderBulk(plan) {
   const policy = plan.searching
     ? 'Approve the best strong match and one fallback for each track as sources are found.'
     : plan.ready ? 'Confirm the best strong match and the fallback shown for each eligible track.' : 'The search finished with no strong matches.';
-  setText('#bulk-notes', confirmed ? 'The fallback runs after a confirmed failure. Download progress continues when you close this window.'
-    : `${policy} Uncertain tracks stay in review. A fallback is tried once after a confirmed failure.`);
+  const note = confirmed ? 'The fallback runs after a confirmed failure. You can close this window and return to check progress.'
+    : `${policy} Uncertain tracks stay in review. A fallback is tried once after a confirmed failure.`;
+  setText('#bulk-notes', overview?.settings.queue_paused ? `${note} Resume the queue to start pending work.` : note);
   const warnings = [[plan.no_fallback, 'without a fallback'], [plan.fallback_used, 'using the fallback'],
     [plan.uncertain, 'uncertain'], [plan.missing, 'not found'], [plan.failed, 'failed']];
   const warningText = warnings.filter(([n]) => n).map(([n, text]) => `${number(n)} ${text}`).join(' · ');
@@ -1135,7 +1251,10 @@ $('#bulk-cancel').onclick = () => action($('#bulk-cancel'), async () => {
   await refresh();
 }, setBulkError);
 $('#pause-queue').onclick = () => action($('#pause-queue'), async () => {
-  await api(`queue/${overview.settings.queue_running ? 'pause' : 'resume'}`, 'POST');
+  const paused = !overview.settings.queue_paused;
+  await api(`queue/${paused ? 'pause' : 'resume'}`, 'POST');
+  overview.settings.queue_paused = paused;
+  renderQueueNote();
   await refresh();
 });
 
@@ -1196,7 +1315,7 @@ for (const dialog of document.querySelectorAll('dialog')) {
 
 async function checkSlskd() {
   const result = await api('slskd/status').catch(() => ({}));
-  slskdConnected = Boolean(result.reachable && result.session?.isLoggedIn);
+  slskdConnected = Boolean(result.reachable && result.session?.isConnected && result.session.isLoggedIn);
   setText('#slskd-state', slskdConnected ? 'Soulseek connected' : result.reachable ? 'Soulseek login needed' : 'slskd offline');
   $('#slskd-dot').classList.toggle('offline', !slskdConnected);
   renderQueueNote();

@@ -43,7 +43,17 @@
 .tag:hover { background: #eff4e5; }
 .tag-active { background: #eef5e3; border-color: #d6e4c3; }
 .applied-filters > .text-button { padding: 5px; }
-.filter-note, .queue-note { padding: 9px 24px; font-size: 11px; line-height: 1.5; color: #5d583f; background: #faf7ed; border-bottom: 1px solid var(--line); }
+.filter-note { padding: 9px 24px; font-size: 11px; line-height: 1.5; color: #5d583f; background: #faf7ed; border-bottom: 1px solid var(--line); }
+.queue-panel { padding: 12px 24px; background: #f7f9f1; border-bottom: 1px solid var(--line); }
+.queue-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.queue-heading h3 { font-size: 13px; padding-top: 6px; }
+#queue-note { color: #5d583f; font-size: 11px; line-height: 1.5; margin-top: 4px; overflow-wrap: anywhere; }
+.queue-stages { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.queue-stage {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 8px; border-radius: 6px;
+  border: 1px solid #d5deca; background: #fff; color: #425238; font-size: 11px;
+}
+.queue-stage:hover, .queue-stage[aria-pressed="true"] { border-color: #698651; background: #e8f0db; }
 .batch-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 11px 24px; background: #f3f7ea; border-bottom: 1px solid #dde7d0;
@@ -67,6 +77,7 @@
 .genre-col { width: 15%; }
 .genre-cell { max-width: 180px; color: #5f6e55; line-height: 1.4; overflow-wrap: anywhere; }
 .status.approved { background: #edf0f9; color: #556485; }
+.status.held { background: #fcf0d9; color: #78552d; }
 td:last-child .details-button { display: block; margin: 5px 0 0 auto; }
 #toast { pointer-events: none; position: fixed; z-index: 5; right: 20px; bottom: 16px; width: min(440px, calc(100% - 40px)); margin: 0; box-shadow: 0 4px 22px #17282020; }
 
@@ -130,6 +141,14 @@ summary.source-description { cursor: pointer; width: fit-content; font-weight: 6
 .bulk-source details > div { margin: 5px 0 2px; }
 .bulk-warning { margin-top: 5px; font-size: 11px; line-height: 1.4; }
 .bulk-track .text-button { margin-top: 5px; }
+.track-details-status { color: #475b36; font-size: 12px; font-weight: 650; }
+.track-details-message { margin-top: 8px; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.track-details-source { margin-top: 16px; }
+.track-details-source h3 { font-size: 11px; margin-bottom: 5px; }
+.track-details-identifiers { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 10px; font-size: 11px; }
+.track-details-identifiers dd { margin: 0; overflow-wrap: anywhere; }
+.track-details-actions { flex-wrap: wrap; gap: 8px; }
+#track-details-error { margin-top: 10px; }
 .bulk-empty { padding: 13px 0; color: #5f6e55; font-size: 12px; }
 .bulk-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 7px; margin-top: 8px; font-size: 11px; color: #5f6e55; }
 .bulk-pagination span { margin-right: auto; }
@@ -154,7 +173,7 @@ summary.source-description { cursor: pointer; width: fit-content; font-weight: 6
   .toolbar .filters { flex-wrap: wrap; gap: 0 9px; overflow: visible; }
   .queue-actions .primary { flex: 0 1 auto; }
   .queue-actions .button { padding-inline: 9px; min-height: 33px; font-size: 11px; }
-  .applied-filters, .filter-note, .batch-banner, .queue-note, .table-controls { padding-inline: 13px; }
+  .applied-filters, .filter-note, .batch-banner, .queue-panel, .table-controls { padding-inline: 13px; }
   .filter-panel { padding: 12px 13px; }
   .filter-fields { gap: 13px; }
   .artist-facet, .genre-facet { grid-column: 1 / -1; }
@@ -168,7 +187,7 @@ summary.source-description { cursor: pointer; width: fit-content; font-weight: 6
   .table-wrap th, .table-wrap td { padding-inline: 5px; }
   .table-wrap .selection-col { width: 29px; }
   .table-wrap .genre-col { width: 100px; }
-  .table-wrap .action-col { width: 55px; }
+  .table-wrap .action-col { width: 62px; }
   .table-wrap th:nth-last-child(2) { width: 83px; }
   .table-wrap .track-cell { min-width: 0; }
   .table-wrap .length-col, .table-wrap .length-cell { display: none; }

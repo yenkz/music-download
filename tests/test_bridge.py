@@ -2,6 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 import tempfile
+from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
@@ -37,7 +38,7 @@ def responses(format='flac', bitrate=900, length=180, title='Example Song', arti
 
 
 def queued_batch(candidates, _):
-    return {'transfers': [{'filename': candidate['filename'], 'state': 'Queued, Remotely'} for candidate in candidates]}
+    return {'transfers': [candidate | {'state': 'Queued, Remotely'} for candidate in candidates]}
 
 
 class ImportTests(unittest.TestCase):
@@ -366,7 +367,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*service.submissions)
         self.assertEqual(self.db.get_track(1)['status'],'queued')
         self.assertEqual(slskd.enqueue.await_count,1)
-        with self.assertRaises(ValueError): await service.submit(1,0)
+        with self.assertRaises(ValueError):
+            await service.submit(1, 0, '0' * 64)
         self.assertEqual(self.db.queue(retry=True),0)
 
     async def test_completed_transfer_links_to_the_final_filename_after_restart(self):
@@ -443,11 +445,12 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         slskd=AsyncMock()
         slskd.enqueue.side_effect=httpx.ReadTimeout('lost response')
         service=QueueService(self.db,slskd)
-        await service.submit(1,0)
-        saved=self.db.get_track(1)
-        self.assertEqual(saved['status'],'submitting')
-        slskd.downloads.return_value=[{'batchId':saved['batch_id'], 'filename':saved['selected']['filename'],
-                                      'state':'Completed, Succeeded','percentComplete':100}]
+        await service.submit(1, 0, self.db.get_track(1)['candidate_revision'])
+        service.schedule(self.db.settings())
+        await asyncio.gather(*service.submissions)
+        saved = self.db.get_track(1)
+        slskd.downloads.return_value = [saved['selected'] | {'batchId': saved['batch_id'],
+            'state': 'Completed, Succeeded', 'percentComplete': 100}]
         await service.sync()
         self.assertEqual(self.db.get_track(1)['status'],'downloaded')
         self.assertEqual(slskd.enqueue.await_count,1)
@@ -457,24 +460,50 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.db.update(1,status='review',candidates=rank_candidates(track_dict(),responses(),DEFAULT_SETTINGS))
         slskd=AsyncMock()
         slskd.enqueue.side_effect=SubmissionRejected('peer offline')
-        await QueueService(self.db,slskd).submit(1,0)
+        service = QueueService(self.db, slskd)
+        await service.submit(1, 0, self.db.get_track(1)['candidate_revision'])
+        service.schedule(self.db.settings())
+        await asyncio.gather(*service.submissions)
         self.assertEqual(self.db.get_track(1)['status'],'failed')
         self.assertEqual(self.db.queue(retry=True),1)
 
     async def test_missing_batch_reuses_same_uuid(self):
         self.db.import_playlist('One','one','csv',[self.song])
         candidates=rank_candidates(track_dict(),responses(),DEFAULT_SETTINGS)
-        self.db.update(1,status='submitting',selected=candidates[0],batch_id='same-id')
+        self.db.update(1, status='approved', selected=candidates[0])
+        self.db.start_submissions([(self.db.get_track(1), candidates[0])], 'same-id', 1)
         self.db.set_settings({'queue_running':True})
         with self.db.connect() as db: db.execute('UPDATE tracks SET updated_at=?',(time.time()-100,))
         slskd=AsyncMock()
         slskd.downloads.return_value=[]
         slskd.batch.return_value=None
-        slskd.enqueue.side_effect=queued_batch
+        slskd.enqueue.side_effect = httpx.ReadTimeout('replay response lost')
         service=QueueService(self.db,slskd)
         await service.sync()
         await asyncio.gather(*service.submissions)
         slskd.enqueue.assert_awaited_once_with(candidates,'same-id')
+        self.assertEqual(self.db.get_track(1)['status'], 'held')
+        with self.db.connect() as db:
+            db.execute('UPDATE tracks SET updated_at=?', (time.time() - 100,))
+        await service.sync()
+        slskd.enqueue.assert_awaited_once()
+
+    async def test_manual_searches_take_next_slot_without_starving_bulk(self):
+        songs = [Track(f'Song {index}', ['Artist']) for index in range(1, 7)]
+        self.db.import_playlist('One', 'one', 'csv', songs)
+        self.db.queue()
+        for track_id in range(2, 6):
+            self.assertTrue(self.db.request_search(track_id))
+        slskd = AsyncMock()
+        slskd.search.return_value = ('fixture-search', [])
+        service = QueueService(Database(self.db.path), slskd)
+        for _ in songs:
+            service.schedule(self.db.settings() | {'search_workers': 1})
+            await asyncio.gather(*service.jobs)
+        queries = [call.args[0] for call in slskd.search.await_args_list]
+        self.assertEqual(queries[0], 'Artist Song 2')
+        self.assertLess(queries.index('Artist Song 1'), queries.index('Artist Song 5'))
+        self.assertEqual(set(queries), {f'Artist {song.title}' for song in songs})
 
     async def test_http_enqueue_rejection_and_conflict_recovery(self):
         async def handler(request):
@@ -690,13 +719,14 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db.get_track(3)['status'], 'not_found')
 
         approved = db.approval_group(1, ())[0]
-        primary = service.begin_submission(approved, approved['selected'])
-        slskd.enqueue.side_effect = [httpx.ReadTimeout('lost response'), queued_batch([primary['bulk_fallback']], None)]
-        await service.launch_submission([primary])
+        slskd.enqueue.side_effect = [httpx.ReadTimeout('lost response'), queued_batch([approved['bulk_fallback']], None)]
+        service.schedule(db.settings())
+        primary = db.get_track(1)
+        await asyncio.gather(*service.submissions)
         slskd.downloads.return_value = []
         slskd.batch.return_value = None
         await service.sync()
-        self.assertEqual(db.get_track(1)['status'], 'submitting')
+        self.assertEqual(db.get_track(1)['status'], 'held')
         self.assertEqual(db.approval_group(1, ()), [])
         for transfer in ({'state': 'Errored'}, {'state': 'Completed, TimedOut', 'nextAttemptAt': 'future'}):
             slskd.downloads.return_value = [transfer | {'batchId': primary['batch_id'], 'filename': primary['selected']['filename']}]
@@ -708,10 +738,11 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         service = QueueService(Database(db.path), slskd)
         approved = db.approval_group(1, ())[0]
         self.assertIn('confirmed fallback', approved['bulk_warning'])
-        fallback = service.begin_submission(approved, approved['selected'])
+        service.schedule(db.settings())
+        fallback = db.get_track(1)
         self.assertNotEqual(fallback['batch_id'], primary['batch_id'])
         service.apply_transfer(primary, {'state': 'Completed, Succeeded'})
-        await service.launch_submission([fallback])
+        await asyncio.gather(*service.submissions)
         self.assertEqual([call.args[0][0]['format'] for call in slskd.enqueue.await_args_list], ['flac', 'mp3'])
         slskd.downloads.return_value = [{'batchId': fallback['batch_id'], 'filename': fallback['selected']['filename'],
                                          'state': 'Completed, Rejected'}]
@@ -793,7 +824,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db.get_track(205)['status'], 'pending')
                 self.assertEqual(db.get_track(206)['status'], 'ready')
 
-    async def test_selection_api_and_selected_downloads_respect_queue_capacity(self):
+    async def test_selection_api_and_manual_approvals_use_the_background_queue(self):
         from app.main import create_app
         app = create_app(self.config, start_worker=False)
         db, service = app.state.db, app.state.service
@@ -823,13 +854,111 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 slskd.enqueue.side_effect = queued_batch
                 service.slskd = slskd
                 db.set_settings({'max_inflight': 1})
-                response = await client.post('/api/tracks/1/download', headers=headers, json={'index': 0})
-                self.assertEqual(response.json()['status'], 'queued')
-                response = await client.post('/api/tracks/2/download', headers=headers, json={'index': 0})
-                self.assertEqual(response.status_code, 400)
-                self.assertIn('queue is full', response.json()['detail'])
-                self.assertEqual(db.get_track(2)['status'], 'review')
+                for track_id in [1, 2]:
+                    details = (await client.get(f'/api/tracks/{track_id}')).json()
+                    response = await client.post(f'/api/tracks/{track_id}/download', headers=headers,
+                        json={'index': 0, 'revision': details['candidate_revision']})
+                    self.assertEqual(response.status_code, 202)
+                    self.assertEqual(response.json()['status'], 'approved')
+                slskd.enqueue.assert_not_awaited()
+
+                service.schedule(db.settings())
+                await asyncio.gather(*service.submissions)
+                self.assertEqual(db.get_track(1)['status'], 'queued')
+                self.assertEqual(db.get_track(2)['status'], 'approved')
                 self.assertEqual(slskd.enqueue.await_count, 1)
+
+    async def test_paused_queue_accepts_find_bulk_and_manual_approval_until_resumed(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db, service = app.state.db, app.state.service
+        db.import_playlist('Test', 'test', 'csv', [
+            self.song, Track('Bulk Song', ['Artist']), Track('Manual Download', ['Artist']),
+        ])
+        candidates = rank_candidates(track_dict(), responses(), DEFAULT_SETTINGS)
+        db.update(3, status='review', candidates=candidates, search_id='latest')
+        service.slskd = AsyncMock()
+        service.slskd.enqueue.side_effect = queued_batch
+        service.slskd.search.return_value = ('fixture-search', [])
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                         headers={'X-Local-Request': '1'}) as client:
+                self.assertEqual((await client.post('/api/queue/pause')).status_code, 200)
+                self.assertEqual((await client.post('/api/tracks/1/retry')).status_code, 200)
+                batch = await client.post('/api/bulk', json={'track_ids': [2]})
+                self.assertEqual(batch.status_code, 200)
+                batch_id = batch.json()['id']
+                plan = (await client.get(f'/api/bulk/{batch_id}')).json()
+                confirmation = await client.post(f'/api/bulk/{batch_id}/confirm',
+                    json={'approve_remaining': True, 'revision': plan['streaming_revision']})
+                self.assertEqual(confirmation.status_code, 200)
+                revision = (await client.get('/api/tracks/3')).json()['candidate_revision']
+                response = await client.post('/api/tracks/3/download', json={'index': 0, 'revision': revision})
+                self.assertEqual(response.status_code, 202)
+                settings = (await client.get('/api/status')).json()['settings']
+                self.assertTrue(settings['queue_paused'])
+                self.assertFalse(settings['queue_running'])
+                self.assertFalse(Database(db.path).settings()['queue_running'])
+                service.slskd.enqueue.assert_not_awaited()
+                service.slskd.search.assert_not_awaited()
+
+                self.assertEqual((await client.post('/api/queue/resume')).status_code, 200)
+                service.schedule(db.settings())
+                await asyncio.gather(*service.jobs, *service.submissions)
+                self.assertEqual(db.get_track(3)['status'], 'queued')
+                self.assertFalse(db.settings()['queue_paused'])
+                service.slskd.enqueue.assert_awaited_once()
+
+    async def test_manual_approval_rejects_stale_candidate_revision(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db = app.state.db
+        db.import_playlist('Test', 'test', 'csv', [self.song])
+        first = rank_candidates(track_dict(), responses(), DEFAULT_SETTINGS)
+        second = rank_candidates(track_dict(), responses(format='mp3', bitrate=320), DEFAULT_SETTINGS)
+        db.update(1, status='review', search_id='first', candidates=first)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                         headers={'X-Local-Request': '1'}) as client:
+                old = (await client.get('/api/tracks/1')).json()['candidate_revision']
+                db.update(1, search_id='second', candidates=second)
+                stale = await client.post('/api/tracks/1/download', json={'index': 0, 'revision': old})
+                self.assertEqual(stale.status_code, 400)
+                self.assertEqual(db.get_track(1)['status'], 'review')
+                self.assertIsNone(db.get_track(1)['selected'])
+                new = (await client.get('/api/tracks/1')).json()['candidate_revision']
+                approved = await client.post('/api/tracks/1/download', json={'index': 0, 'revision': new})
+                self.assertEqual(approved.status_code, 202)
+                self.assertEqual(approved.json()['selected'], second[0])
+
+    async def test_pause_during_a_library_scan_stays_in_effect(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db, service = app.state.db, app.state.service
+        db.set_settings({'queue_running': True})
+        started, release = Event(), Event()
+
+        def held_scan(*_):
+            started.set()
+            release.wait(5)
+            return {'matched': 0}
+
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                         headers={'X-Local-Request': '1'}) as client:
+                with patch('app.main.scan_library', side_effect=held_scan):
+                    scan = asyncio.create_task(client.post('/api/library/scan'))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                        self.assertTrue(service.dispatch_paused)
+                        self.assertEqual((await client.post('/api/queue/pause')).status_code, 200)
+                    finally:
+                        release.set()
+                        self.assertEqual((await scan).status_code, 200)
+
+        self.assertFalse(service.dispatch_paused)
+        self.assertTrue(db.settings()['queue_paused'])
+        self.assertFalse(db.settings()['queue_running'])
 
 
 class TransferTests(unittest.TestCase):

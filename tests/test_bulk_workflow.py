@@ -92,6 +92,17 @@ class BulkWorkflowTests(unittest.TestCase):
         batch_id = self.db.prepare_bulk(self.scope, [1])['id']
         self.assertEqual(self.db.bulk_plan(batch_id, 20, 0)['items'][0]['bulk_fallback'], FALLBACK)
 
+    def test_cancel_draft_preserves_manually_prioritized_searches(self):
+        self.assertTrue(self.db.request_search(1))
+        batch_id = self.db.prepare_bulk(self.scope)['id']
+        self.assertTrue(self.db.request_search(2))
+        self.db.cancel_bulk(batch_id)
+
+        self.assertEqual([self.db.get_track(i)['status'] for i in range(1, 4)], ['pending', 'pending', 'ready'])
+        self.assertEqual([self.db.claim_next()['id'], self.db.claim_next()['id']], [1, 2])
+        self.assertIsNone(self.db.claim_next())
+        self.assertIsNone(self.db.get_track(2)['bulk_batch_id'])
+
 
 class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
     async def test_next_slot_favors_available_peers(self):
@@ -141,7 +152,7 @@ class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 {'batchId': second[1], 'filename': FALLBACK['filename'], 'state': 'Queued'},
             ]
             await service.sync()
-            self.assertEqual((db.get_track(1)['status'], db.get_track(3)['status']), ('downloaded', 'failed'))
+            self.assertEqual((db.get_track(1)['status'], db.get_track(3)['status']), ('downloaded', 'held'))
             self.assertEqual(db.get_track(3)['selected'], timed_out)
             slskd.downloads.return_value[0]['state'] = 'InProgress'
             await service.sync()
@@ -164,8 +175,8 @@ class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await service.sync()
             service.schedule(db.settings())
             self.assertEqual(db.get_track(1)['status'], 'approved')
-            with self.assertRaisesRegex(ValueError, 'queue is full'):
-                await service.submit(2, 0)
+            reviewed = await service.submit(2, 0, db.get_track(2)['candidate_revision'])
+            self.assertEqual(reviewed['status'], 'approved')
             slskd.enqueue.assert_not_awaited()
 
             slskd.downloads.return_value = [remote, {'state': 'Completed, Succeeded'}]
@@ -174,14 +185,85 @@ class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await service.sync()
             service.schedule(db.settings())
             await asyncio.gather(*service.submissions)
-            approved = db.get_track(1)
+            approved = db.get_track(2)
             self.assertEqual(approved['status'], 'queued')
+            self.assertEqual(db.get_track(1)['status'], 'approved')
             slskd.enqueue.assert_awaited_once()
 
-            slskd.downloads.return_value = [remote | {'batchId': approved['batch_id'], 'filename': BEST['filename']}]
+            slskd.downloads.return_value = [remote | {'batchId': approved['batch_id'], 'filename': FALLBACK['filename']}]
             await service.sync()
-            reviewed = await service.submit(2, 0)
-            self.assertEqual(reviewed['status'], 'queued')
+            service.schedule(db.settings())
+            await asyncio.gather(*service.submissions)
+            self.assertEqual(db.get_track(1)['status'], 'queued')
+
+    async def test_unmatched_duplicate_does_not_block_another_approval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / 'library.sqlite3')
+            db.import_playlist('Test', 'test', 'csv', [
+                Track('Ambiguous Song', ['Artist']), Track('Next Song', ['Artist']),
+            ])
+            source = BEST | {'size': 100}
+            other = FALLBACK | {'size': 200}
+            db.update(1, status='approved', selected=source, bulk_best=source, bulk_fallback=other)
+            db.update(2, status='approved', selected=other)
+            db.set_settings({'queue_running': True})
+            slskd = AsyncMock()
+            slskd.downloads.return_value = []
+            slskd.batch.return_value = None
+            slskd.enqueue.side_effect = [
+                {'failures': [{'filename': source['filename'], 'message': 'Download already in progress'}]},
+                {'transfers': [other | {'state': 'InProgress'}]},
+            ]
+            service = QueueService(db, slskd, download_slots=1)
+
+            service.schedule(db.settings())
+            await asyncio.gather(*service.submissions)
+            held = db.get_track(1)
+            self.assertEqual(held['status'], 'held')
+            self.assertTrue(held['batch_id'])
+            self.assertEqual(held['selected'], source)
+            self.assertFalse(db.request_search(1))
+            self.assertEqual(db.bulk_count(TrackScope(), [1]), 0)
+
+            await service.sync()
+            service.schedule(db.settings())
+            await asyncio.gather(*service.submissions)
+            self.assertEqual(db.get_track(2)['status'], 'downloading')
+            self.assertEqual(db.get_track(1)['batch_id'], held['batch_id'])
+            self.assertEqual(slskd.enqueue.await_count, 2)
+
+    async def test_check_adopts_an_existing_active_transfer_without_submitting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / 'library.sqlite3')
+            db.import_playlist('Test', 'test', 'csv', [Track('Existing Song', ['Artist'])])
+            source = BEST | {'size': 100}
+            db.update(1, status='approved', selected=source)
+            slskd = AsyncMock()
+            slskd.downloads.return_value = []
+            slskd.batch.return_value = None
+            slskd.enqueue.return_value = {
+                'failures': [{'filename': source['filename'], 'message': 'Download already in progress'}]}
+            service = QueueService(db, slskd, download_slots=1)
+            service.schedule(db.settings())
+            await asyncio.gather(*service.submissions)
+            self.assertEqual(db.get_track(1)['status'], 'held')
+
+            queued = source | {'id': 'existing-transfer', 'batchId': 'existing-batch', 'state': 'Queued, Remotely'}
+            slskd.downloads.return_value = [queued | {'size': 101}]
+            self.assertEqual((await service.recheck(1))['status'], 'held')
+            self.assertEqual(service.available_download_slots, 0)
+
+            restarted = QueueService(Database(db.path), slskd, download_slots=1)
+            slskd.downloads.return_value = [queued]
+            self.assertEqual((await restarted.recheck(1))['status'], 'queued')
+            self.assertEqual(restarted.available_download_slots, 1)
+            self.assertEqual(db.active_count(), 1)
+
+            slskd.downloads.return_value = [queued | {'state': 'Completed, Succeeded', 'percentComplete': 100}]
+            await restarted.sync()
+            self.assertEqual(db.get_track(1)['status'], 'downloaded')
+            self.assertEqual(db.get_track(1)['download_transfer_id'], queued['id'])
+            slskd.enqueue.assert_awaited_once()
 
     async def test_sync_restores_late_downloads_after_enqueue_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -193,6 +275,10 @@ class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
             warning = f'Best source failed. Using the confirmed fallback. {error}'
             for track_id, batch_id in enumerate(('collected', 'queued', 'cancelled'), start=1):
                 db.update(track_id, status='failed', batch_id=batch_id, error=error, bulk_warning=warning)
+            with db.connect() as conn:
+                conn.execute('ALTER TABLE tracks DROP COLUMN hold_reason')
+            db = Database(db.path)
+            self.assertEqual([db.get_track(i)['status'] for i in range(1, 4)], ['held'] * 3)
             slskd = AsyncMock()
             slskd.downloads.return_value = [
                 {'batchId': 'collected', 'state': 'Completed, Succeeded', 'percentComplete': 100, 'removed': True},
@@ -225,6 +311,9 @@ class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 db.update(track_id, status='failed' if track_id == 2 else 'queued',
                           batch_id=f'batch-{track_id}', selected=candidate, bulk_best=candidate, bulk_fallback=FALLBACK,
                           error=DOWNLOAD_INTERRUPTED if track_id == 2 else None)
+            with db.connect() as conn:
+                conn.execute('ALTER TABLE tracks DROP COLUMN hold_reason')
+            db = Database(db.path)
 
             old = [
                 candidate | {'batchId': f'batch-{track_id}', 'state': 'Completed, Errored', 'removed': True,
@@ -245,7 +334,7 @@ class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual((db.get_track(1)['status'], db.get_track(1)['batch_id']), ('queued', 'batch-1'))
             self.assertEqual((db.get_track(2)['status'], db.get_track(2)['progress']), ('downloaded', 100))
-            self.assertEqual((db.get_track(3)['status'], db.get_track(3)['error']), ('failed', DOWNLOAD_INTERRUPTED))
+            self.assertEqual((db.get_track(3)['status'], db.get_track(3)['error']), ('held', DOWNLOAD_INTERRUPTED))
             self.assertEqual(service.available_download_slots, service.download_slots - 1)
 
             resumed.update(state='Completed, Succeeded', percentComplete=100)
