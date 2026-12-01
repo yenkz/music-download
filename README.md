@@ -79,15 +79,17 @@ Spotify Development Mode requires an active Premium subscription for the develop
 
 Reimporting a Spotify playlist or Liked Songs refreshes its membership. Local Spotify tracks and podcast episodes are skipped. The sidebar shows progress for background genre and tempo lookups when metadata is available.
 
+Imports flag tracks with no duration. Soulseek matches for these tracks require manual approval. Reimport a track with a duration to enable strong matching when the other checks pass.
+
 ## Find and download music
 
-1. Select the playlist you imported. If you already have tagged copies in your [music folders](#music-folders-and-sharing), click **Scan local music** first. Matched files appear under **Collected**.
-2. Try a single track. Click **Find** on its row to prioritize its search. When candidates are ready, click **Review**, check the filename, duration, and format, and click **Download** on the source you want. The bridge saves your choice and prioritizes it when a transfer slot opens.
+1. Select the playlist you imported. The bridge checks your music folders at startup and roughly once a minute, reading tags for new and changed files. Click **Scan local music** for an immediate check. Matched files appear under **Collected**. [Music folders and sharing](#music-folders-and-sharing)
+2. Click **Find** on a track to prioritize its search. **Review** shows the filename, duration difference, title and version evidence, format, and the peer's reported availability. Click **Download** to save your choice for the next available slot. From **Review** or **Review search**, you can see why files were filtered, edit the query, and search again.
 3. For a batch, use search or **Filters** to narrow the playlist. Click **Apply filters**. **Prepare** includes eligible tracks across all pages of that view. Check individual tracks first to limit preparation to your selection.
 4. Review the sources, then confirm. **Confirm as matches are found** approves strong matches while searches are still running. You can also wait for the full list and approve it after reviewing the sources. A confirmed transfer gets one fallback attempt when a fallback exists and the first attempt definitively fails.
-5. Use the queue counts to see what is waiting to search, approved, queued in slskd, downloading, or held for a transfer check. The queue also shows slots used by the bridge and other slskd transfers. Open **Details** for time in the current stage, average download speed, and peer queue position when slskd reports it. **Download batches → Needs attention** shows tracks that need review or have transfer errors. Completed files appear in your downloads folder, with the linked filename in **Details**.
+5. Use the queue counts to see what is waiting to search, approved, queued in slskd, downloading, or held for a transfer check. The queue also shows slots used by the bridge and other slskd transfers. Open **Details** for time in the current stage, average download speed, and peer queue position when slskd reports it. **Download batches → Needs attention** shows tracks that need review, have transfer errors, or have a local file to check.
 
-The default preference is FLAC first, then MP3 at 320 kbps. Change quality, search time, concurrency, or automatic approval for individual strong matches in **Preferences**. Matching uses the filenames and audio details reported by peers. Review source details when the exact recording or audio quality matters.
+The default preference is FLAC first, then MP3 at 320 kbps. Changing the format, bitrate floor, or duration tolerance rechecks saved choices in review and draft batches. Search again to check files excluded by the earlier settings. An edited query uses one full search window and the same recording checks.
 
 Two optional controls in **Preferences → Download preferences** let you compare search and scheduling behavior.
 
@@ -97,6 +99,8 @@ Two optional controls in **Preferences → Download preferences** let you compar
 **Pause queue** stops new searches and transfer submissions. Searches already in progress finish, and slskd continues handling existing transfers. You can add searches and approve downloads while paused. Click **Resume queue** to start dispatching them.
 
 If a transfer is held, open **Inspect transfer** and click **Check transfer** to look for the existing download in slskd. The bridge keeps the original submission details for recovery. **Retry** is available once a failure is confirmed.
+
+After slskd completes a transfer, **Finalizing** means the bridge is waiting to link the file. **Collected** means the bridge verified a linked file. A missing file shows **Find replacement**, which queues a priority search. If the music folder is inaccessible, the track shows **Drive unavailable**. Reconnect it to let the next scan check the file. The bridge indexes tagged downloads when it links them so future imports can match them by ISRC or tags.
 
 ### Filters and duplicate tracks
 

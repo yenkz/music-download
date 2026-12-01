@@ -55,7 +55,9 @@ config:
 	$(COMPOSE) config --quiet
 
 test: .venv/.requirements-installed
-	.venv/bin/python -m unittest discover -s tests -v
+	@bridge_test_data=$$(mktemp -d) && \
+	  trap 'rm -rf "$$bridge_test_data"' EXIT && \
+	  APP_DATA_DIR="$$bridge_test_data" .venv/bin/python -m unittest discover -s tests -v
 
 .venv/.requirements-installed: requirements.txt
 	@test -x .venv/bin/python || $(PYTHON) -m venv .venv

@@ -182,7 +182,15 @@
       <div class="settings-info"><b>Spotify setup</b><p>Set your Client ID in <code>.env</code> and register this redirect URI in the Spotify developer dashboard:</p><code id="redirect-uri"></code><p>PKCE login uses no client secret.</p><b>Local music folders</b><p id="music-dirs"></p></div>
       <div class="dialog-actions"><button id="spotify-disconnect" class="text-button" type="button">Disconnect Spotify</button><button class="button primary" type="submit">Save preferences</button></div>
     </form></dialog>
-  <dialog id="matches-dialog" class="dialog matches-dialog"><div class="dialog-heading"><div><div class="eyebrow">CHOOSE YOUR FILE</div><h2 id="match-title">Review matches</h2><p id="match-artist"></p></div><button class="close-dialog icon-button" aria-label="Close">×</button></div><p class="match-hint">Filenames and duration help identify a match; audio content is not verified.</p><div id="matches"></div></dialog>
+  <dialog id="matches-dialog" class="dialog matches-dialog" aria-labelledby="match-title">
+    <div class="dialog-heading"><div><h2 id="match-title">Review search</h2><p id="match-artist"></p></div><button class="close-dialog icon-button" aria-label="Close">×</button></div>
+    <p id="match-summary" class="match-hint"></p>
+    <form id="match-query-form">
+      <label>Search query<input id="match-query" type="text" maxlength="500" placeholder="Artist and title"></label>
+      <div class="match-query-actions"><button class="button compact" type="submit">Search again</button><button id="match-query-reset" class="text-button" type="button">Use default query</button></div>
+    </form>
+    <div id="matches"></div>
+  </dialog>
   <dialog id="bulk-dialog" class="dialog matches-dialog" aria-labelledby="bulk-title">
     <div class="dialog-heading"><div><h2 id="bulk-title">Download batch</h2><p id="bulk-summary" role="status"></p></div><button class="close-dialog icon-button" aria-label="Close">×</button></div>
     <label id="bulk-switch-label" class="bulk-switch" hidden>Batch<select id="bulk-switch"></select></label>

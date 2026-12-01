@@ -8,7 +8,7 @@ import httpx
 
 from .config import DEFAULT_DOWNLOAD_SLOTS
 from .library import link_completed_downloads
-from .matching import rank_candidates
+from .matching import matching_preferences, search_matches
 from .slskd import (DOWNLOAD_INTERRUPTED, DOWNLOAD_REQUEST_LIMIT, REMOTE_ENQUEUE_TIMEOUT,
                     SearchUnavailable, SlskdError, SubmissionRejected, transfer_cancelled, transfer_status)
 
@@ -193,10 +193,12 @@ class QueueService:
         try:
             settings = self.db.settings()
             title = track['title']
+            custom_query = track.get('search_query')
+            query = custom_query or f"{track['artists'][0]} {title}"
             seconds = settings['search_seconds']
-            first_pass = min(FIRST_PASS_SECONDS, seconds - 1) if settings['fast_search'] and seconds > 5 else seconds
-            search_id, responses = await self.slskd.search(f"{track['artists'][0]} {title}", first_pass)
-            candidates = rank_candidates(track, responses, settings)
+            first_pass = min(FIRST_PASS_SECONDS, seconds - 1) if settings['fast_search'] and seconds > 5 and not custom_query else seconds
+            search_id, responses = await self.slskd.search(query, first_pass)
+            candidates, rejections = search_matches(track, responses, settings)
             error = None
             if first_pass < seconds and not (candidates and candidates[0]['strong']):
                 try:
@@ -207,13 +209,14 @@ class QueueService:
                     error = 'The deeper search could not finish. Showing the saved first-pass matches.'
                 else:
                     responses = responses + deeper_responses
-                    candidates = rank_candidates(track, responses, settings)
+                    candidates, rejections = search_matches(track, responses, settings)
             if not candidates:
                 error = ('No Soulseek peers returned files for this search. Try again or increase the search time in Preferences.'
                          if not any(peer.get('files') for peer in responses)
                          else 'No results met the title, duration, and quality filters.')
             self.db.finish_search(track['id'], candidates=candidates, search_id=search_id,
-                status='review' if candidates else 'not_found', error=error)
+                status='review' if candidates else 'not_found', error=error, rejections=rejections,
+                searched_with=matching_preferences(settings), searched_duration=track['duration_ms'])
         except SearchUnavailable:
             try:
                 await asyncio.sleep(5)
@@ -289,6 +292,7 @@ class QueueService:
                 settled = {'bulk_warning': None} if track['status'] == 'held' and status == 'downloaded' else {}
                 self.db.update(track['id'], active_batch=track['batch_id'], status=status, progress=progress, error=None,
                     hold_reason=None, active_transfer_id=identity, interactive=0,
+                    collection_state='finalizing' if status == 'downloaded' else None,
                     download_transfer_id=identity if status == 'downloaded' else None, **settled)
 
     def apply_batch(self, track, batch, *, owners=None):

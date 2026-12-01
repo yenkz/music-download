@@ -10,7 +10,8 @@ const defaults = {title: '', album: '', artist: '', genre: '', exclude_genre: ''
   keep_unknown_genre: true, keep_unknown_bpm: true};
 const labels = {ready: 'Ready', pending: 'Waiting to search', searching: 'Searching', review: 'Review matches',
   not_found: 'Not found', approved: 'Waiting to download', submitting: 'Submitting', queued: 'Queued in slskd',
-  downloading: 'Downloading', held: 'Checking transfer', downloaded: 'Collected', failed: 'Failed', skipped: 'Skipped'};
+  downloading: 'Downloading', held: 'Checking transfer', downloaded: 'Collected', finalizing: 'Finalizing',
+  missing: 'File missing', unavailable: 'Drive unavailable', failed: 'Failed', skipped: 'Skipped'};
 const queueStages = ['pending', 'searching', 'approved', 'submitting', 'queued', 'downloading', 'held'];
 
 let overview, library, playlist = null, criteria = {...defaults};
@@ -203,8 +204,8 @@ function renderSpotify(spotify, current = spotify.liked_songs_import) {
   let message = 'Import your saved tracks.';
   if (state.phase === 'reading') message = state.total ? `Reading ${number(state.processed)} of ${number(state.total)} tracks…` : 'Reading saved tracks…';
   if (state.phase === 'saving') message = `Saving ${count(state.processed, 'track')}…`;
-  if (state.phase === 'enriching') message = `${number(state.result.new + state.result.duplicates)} tracks imported. Checking available genre and BPM…`;
-  if (state.phase === 'complete') message = `${number(state.result.new + state.result.duplicates)} tracks imported.${state.warning ? ' ' + state.warning : ''}`;
+  if (state.phase === 'enriching') message = `${number(state.result.new + state.result.duplicates)} tracks imported.${durationWarning(state.result)} Checking available genre and BPM…`;
+  if (state.phase === 'complete') message = `${number(state.result.new + state.result.duplicates)} tracks imported.${durationWarning(state.result)}${state.warning ? ' ' + state.warning : ''}`;
   if (state.phase === 'error') message = state.error;
   setText('#liked-progress', message);
   $('#liked-progress').classList.toggle('warning-text', state.phase === 'error');
@@ -378,10 +379,14 @@ function renderTracks(tracks) {
   updateViewControls();
 }
 
+function displayStatus(track) {
+  return track.status === 'downloaded' && track.collection_state !== 'verified' ? track.collection_state : track.status;
+}
+
 function statusLabel(track) {
   if (track.interactive && track.status === 'pending') return 'Priority search queued';
   if (track.interactive && track.status === 'approved') return 'Priority download queued';
-  return labels[track.status] || track.status;
+  return labels[displayStatus(track)] || track.status;
 }
 
 function trackRow(track) {
@@ -415,7 +420,7 @@ function trackRow(track) {
   body.append(node('span', 'track-art', '♫'), identity);
   trackCell.append(body);
   const state = node('td');
-  const badge = node('span', `status ${track.status}`, statusLabel(track));
+  const badge = node('span', `status ${displayStatus(track)}`, statusLabel(track));
   badge.title = trackMessage(track);
   state.append(badge);
   if (track.status === 'downloading') {
@@ -426,24 +431,28 @@ function trackRow(track) {
     state.append(progress);
   }
   const actions = node('td');
-  if (track.status === 'review') {
-    const review = node('button', 'row-button', 'Review');
+  if (['review', 'not_found'].includes(track.status)) {
+    const review = node('button', 'row-button', track.status === 'review' ? 'Review' : 'Review search');
     review.onclick = () => action(review, () => openTrackMatches(track.id));
     actions.append(review);
+  } else if (track.collection_state === 'missing') {
+    const replace = node('button', 'row-button', 'Find replacement');
+    replace.onclick = () => action(replace, () => searchReplacement(track.id));
+    actions.append(replace);
   } else if (track.status === 'held') {
     const inspect = node('button', 'row-button', 'Inspect');
     inspect.setAttribute('aria-label', 'Inspect transfer');
     inspect.title = 'Inspect transfer';
     inspect.onclick = () => action(inspect, () => openTrackDetails(track.id));
     actions.append(inspect);
-  } else if (['ready', 'not_found', 'failed', 'skipped'].includes(track.status) ||
+  } else if (['ready', 'failed', 'skipped'].includes(track.status) ||
       (track.status === 'pending' && !track.interactive)) {
     const label = {ready: 'Find', pending: 'Prioritize'}[track.status] || 'Retry';
     const retry = node('button', 'row-button', label);
     retry.onclick = () => action(retry, () => searchTrack(track.id));
     actions.append(retry);
   }
-  if (track.status !== 'held' && (badge.title || queueStages.includes(track.status))) {
+  if (!['held', 'review', 'not_found'].includes(track.status) && (badge.title || queueStages.includes(track.status))) {
     const details = node('button', 'text-button details-button', 'Details');
     details.onclick = () => action(details, () => openTrackDetails(track.id));
     actions.append(details);
@@ -453,9 +462,15 @@ function trackRow(track) {
   return row;
 }
 
-async function searchTrack(id) {
-  await api(`tracks/${id}/retry`, 'POST');
+async function searchTrack(id, query) {
+  await api(`tracks/${id}/retry`, 'POST', query === undefined ? undefined : {query});
   toast(overview?.settings.queue_paused ? 'Priority search queued. Resume the queue to start it.' : 'Priority search queued.');
+  await refresh();
+}
+
+async function searchReplacement(id) {
+  await api(`tracks/${id}/replace`, 'POST');
+  toast(overview?.settings.queue_paused ? 'Replacement search queued. Resume the queue to start it.' : 'Replacement search queued.');
   await refresh();
 }
 
@@ -731,19 +746,56 @@ function selectArtistFromInput() {
 function matchDetails(candidate) {
   const details = node('div');
   const parts = candidate.filename.replaceAll('\\', '/').split('/');
+  const peer = candidate.free_slot ? 'Free upload slot' : candidate.queue_length
+    ? `${count(candidate.queue_length, 'file')} in peer queue` : 'No free upload slot reported';
+  const length = candidate.length ? formatTime(candidate.length * 1000) : 'Length unreported';
+  const delta = candidate.duration_delta == null ? '' : ` (${number(candidate.duration_delta)} s difference)`;
   details.append(node('p', 'match-file', parts.pop()), node('p', 'match-meta',
-    `${candidate.format.toUpperCase()}${candidate.bitrate ? ` · ${candidate.bitrate} kbps` : ''} · ${formatTime(candidate.length * 1000)} · ${candidate.username}`),
-    node('p', 'match-directory', parts.join(' / ')));
+    `${candidate.format.toUpperCase()}${candidate.bitrate ? ` · ${candidate.bitrate} kbps` : ''} · ${length}${delta} · ${candidate.username}`),
+    node('p', 'match-meta', `${peer}${candidate.upload_speed ? ` · ${number(Math.round(candidate.upload_speed / 1024))} KiB/s reported` : ''}`));
+  if (candidate.version_match != null) {
+    const versions = candidate.version_tokens.join(', ') || 'none';
+    const expected = candidate.expected_version_tokens.join(', ') || 'none';
+    details.append(node('p', 'match-meta', [
+      candidate.strong ? 'Strong match' : 'Needs review',
+      candidate.title_exact ? 'Exact title' : 'Title only partially matches',
+      candidate.artist_match ? 'Artist found in path' : 'Artist absent from path',
+      candidate.version_match ? `Version tokens match (${versions})` : `Version tokens differ (${versions} found, ${expected} expected)`
+    ].join(' · ')));
+  }
+  if (parts.length) details.append(node('p', 'match-directory', parts.join(' / ')));
   return details;
 }
 
 function showMatches(track) {
   setText('#match-title', track.title);
   setText('#match-artist', track.artist);
+  const rejected = {unavailable: 'locked or unavailable', format: 'format', bitrate: 'MP3 bitrate',
+    title: 'title', duration: 'duration outside tolerance'};
+  const reasons = Object.entries(track.search_rejections || {}).map(([reason, total]) => `${number(total)} ${rejected[reason]}`);
+  const summary = [track.error, !track.duration_ms && 'The track has no imported duration. It requires manual approval.',
+    reasons.length && `Files filtered during search · ${reasons.join(' · ')}`];
+  setText('#match-summary', summary.filter(Boolean).join(' '));
   const list = $('#matches');
   const feedback = node('p', 'review-error');
   feedback.setAttribute('role', 'alert');
   list.replaceChildren(feedback);
+  const query = $('#match-query');
+  const defaultQuery = `${track.artists[0]} ${track.title}`;
+  query.value = track.search_query || defaultQuery;
+  $('#match-query-reset').onclick = () => {
+    query.value = defaultQuery;
+    query.focus();
+  };
+  const form = $('#match-query-form');
+  form.onsubmit = event => {
+    event.preventDefault();
+    action(form.querySelector('[type=submit]'), async () => {
+      const value = query.value.trim();
+      await searchTrack(track.id, value === defaultQuery ? '' : value);
+      $('#matches-dialog').close();
+    }, message => { feedback.textContent = message; });
+  };
   for (const [index, candidate] of track.candidates.entries()) {
     const item = node('div', 'match-item');
     const download = node('button', 'button primary', 'Download');
@@ -769,7 +821,7 @@ function showMatches(track) {
 
 async function openTrackMatches(id) {
   const track = await api(`tracks/${id}`);
-  if (track.status !== 'review') throw new Error('This track is no longer waiting for review.');
+  if (!['review', 'not_found'].includes(track.status)) throw new Error('This track is no longer waiting for review.');
   showMatches(track);
 }
 
@@ -858,7 +910,7 @@ function batchSummary(plan) {
   }
   const summary = [...search, [plan.approved, 'waiting to download'], [plan.submitting, 'submitting'],
     [plan.queued, 'queued in slskd'], [plan.downloading, 'downloading'], [plan.held, 'checking transfers'],
-    [plan.collected, 'collected']];
+    [plan.finalizing, 'finalizing'], [plan.collected, 'collected'], [plan.unavailable_files, 'local files to check']];
   return summary.filter(([n]) => n).map(([n, label]) => `${number(n)} ${label}`).join(' · ') || 'Batch finished';
 }
 
@@ -877,12 +929,14 @@ function sourceDetails(label, candidate) {
   return cell;
 }
 
-function trackMessage({bulk_warning, error, local_filename}) {
+function trackMessage({bulk_warning, error, local_filename, collection_state}) {
   const fallbackWarning = 'Best source failed. Using the confirmed fallback.';
   const message = error && bulk_warning?.trim() === `${fallbackWarning} ${error.trim()}`
     ? `The best source and fallback both failed. ${error.trim()}`
     : [local_filename, bulk_warning, error].filter(Boolean).join(' ');
-  return message.replace(/Download failed to enqueue remotely after hard time limit of (\d+) secs\b\.?/gi,
+  const localMessage = {finalizing: 'Transfer finished. Waiting for the final file to be linked.',
+    missing: 'The local file could not be found.', unavailable: 'Reconnect the music folder to check this file.'}[collection_state];
+  return [message, localMessage].filter(Boolean).join(' ').replace(/Download failed to enqueue remotely after hard time limit of (\d+) secs\b\.?/gi,
     'slskd timed out after $1 seconds while queuing the download.');
 }
 
@@ -893,7 +947,7 @@ function bulkTrack(track, previous) {
   const title = node('div', 'bulk-identity');
   title.append(node('strong', '', track.title), node('p', '', track.artist));
   const state = track.status === 'review' ? (track.bulk_best ? 'Ready' : 'Uncertain') : statusLabel(track);
-  identity.append(title, node('span', `status ${track.status}`, state));
+  identity.append(title, node('span', `status ${displayStatus(track)}`, state));
   row.append(identity);
   if (track.bulk_best || track.selected) {
     const sources = node('div', 'bulk-sources');
@@ -907,6 +961,14 @@ function bulkTrack(track, previous) {
     const review = node('button', 'text-button', 'Review file choices');
     review.onclick = () => action(review, () => openTrackMatches(track.id), setBulkError);
     row.append(review);
+  } else if (track.status === 'not_found') {
+    const review = node('button', 'text-button', 'Review search');
+    review.onclick = () => action(review, () => openTrackMatches(track.id), setBulkError);
+    row.append(review);
+  } else if (track.collection_state === 'missing') {
+    const replace = node('button', 'text-button', 'Find replacement');
+    replace.onclick = () => action(replace, () => searchReplacement(track.id), setBulkError);
+    row.append(replace);
   } else if (track.status === 'held') {
     const inspect = node('button', 'text-button', 'Inspect transfer');
     inspect.onclick = () => action(inspect, () => openTrackDetails(track.id), setBulkError);
@@ -915,7 +977,7 @@ function bulkTrack(track, previous) {
     const prioritize = node('button', 'text-button', 'Prioritize search');
     prioritize.onclick = () => action(prioritize, () => searchTrack(track.id), setBulkError);
     row.append(prioritize);
-  } else if (['not_found', 'failed'].includes(track.status)) {
+  } else if (track.status === 'failed') {
     const retry = node('button', 'text-button', 'Retry search');
     retry.onclick = () => action(retry, () => searchTrack(track.id), setBulkError);
     row.append(retry);
@@ -1027,6 +1089,10 @@ async function showBulk(id) {
   await refreshBulk();
 }
 
+function durationWarning(result) {
+  return result.missing_duration ? ` Soulseek matches for ${count(result.missing_duration, 'track')} without a duration require manual approval.` : '';
+}
+
 async function importFiles(files) {
   if (!files.length) return;
   const data = new FormData();
@@ -1034,7 +1100,7 @@ async function importFiles(files) {
   setText('#drop-zone b', 'Importing…');
   try {
     const result = await api('import/csv', 'POST', data);
-    toast(result.results.map(item => item.error ? `${item.name} · ${item.error}` : `${item.name} · ${count(item.new, 'new track')}`).join(' · '),
+    toast(result.results.map(item => item.error ? `${item.name} · ${item.error}` : `${item.name} · ${count(item.new, 'new track')}.${durationWarning(item)}`).join(' · '),
       result.results.some(item => item.error));
     await refresh();
   } catch (error) {
@@ -1076,7 +1142,7 @@ $('#spotify-form').onsubmit = event => {
   action($('#spotify-form button'), async () => {
     const result = await api('import/spotify', 'POST', {url: $('#spotify-url').value.trim()});
     $('#spotify-url').value = '';
-    toast(`${result.name} · ${count(result.new, 'new track')}`);
+    toast(`${result.name} · ${count(result.new, 'new track')}.${durationWarning(result)}`);
     selectPlaylist(result.playlist_id, {scroll: true});
     await refresh();
   });
@@ -1090,6 +1156,7 @@ $('#spotify-browse').onclick = () => action($('#spotify-browse'), async () => {
     const button = node('button', 'button compact', 'Import');
     button.onclick = () => action(button, async () => {
       const result = await api('import/spotify', 'POST', {url: item.id});
+      toast(`${result.name} · ${count(result.new, 'new track')}.${durationWarning(result)}`);
       $('#browse-dialog').close();
       selectPlaylist(result.playlist_id, {scroll: true});
       await refresh();
@@ -1282,7 +1349,8 @@ $('#scan-library').onclick = () => action($('#scan-library'), async () => {
   toast('Scanning configured music folders…');
   const result = await api('library/scan', 'POST');
   const relinked = result.relinked ? ` · ${count(result.relinked, 'track')} relinked` : '';
-  toast(`${count(result.indexed, 'tagged file')} indexed · ${count(result.matched, 'track')} matched${relinked}. ${result.warnings.join(' ')}`);
+  const errors = result.errors ? ` ${count(result.errors, 'read error')}.` : '';
+  toast(`${count(result.indexed, 'tagged file')} indexed · ${count(result.matched, 'track')} matched${relinked}.${errors} ${result.warnings.join(' ')}`);
   await refresh();
 });
 $('#open-settings').onclick = () => action($('#open-settings'), async () => {

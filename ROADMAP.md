@@ -30,10 +30,18 @@ The review found that an individual **Find** could join the end of a large bulk 
 - The queue shows bridge and other slskd slot usage. Track details show time in stage, average speed, peer queue position when reported, and elapsed time from approval to the first observed byte.
 - **Preferred slots per peer** is off by default. A positive target spreads approved files across peers within each priority group while allowing a busy peer to use remaining capacity. The scheduler uses the approved sources and existing global slot limits. [Peer selection](app/db.py) · [Transfer reconciliation](app/service.py) · [slskd transfer reporting](https://github.com/slskd/slskd/blob/0.26.2/src/slskd/Transfers/Downloads/DownloadService.cs)
 
+### Explain matches and misses
+
+- Review shows duration difference, title and version evidence, format, and peer availability. Search misses report why files were filtered and let you edit the query.
+- Imports flag tracks without durations. Matching preference changes recheck saved individual choices and draft batch sources before approval. [Matching](app/matching.py) · [Bulk preparation](app/db.py)
+
+### Make collection status reflect the file
+
+- Collection tracks distinguish finalizing, verified, missing, and unavailable files. **Find replacement** is available when the file is missing. Background scans reuse unchanged tags and can relink moved files.
+- The bridge indexes tags when it links completed downloads and uses an ISRC index for local lookup. A generated import against 30,000 file fixtures took 0.89 seconds before adding the index and 0.02 seconds with it. [Local scan](app/library.py) · [Local lookup](app/db.py)
+
 ## Workflow improvements
 
-- **Explain matches and misses.** Show duration difference, version evidence, format, and peer availability. Explain why results failed and offer an editable search query. Flag missing durations during import because they prevent automatic strong approval. Revalidate saved candidates when matching preferences change. [Matching](app/matching.py) · [Bulk preparation](app/db.py)
-- **Make collection status reflect the file.** Distinguish finalizing, verified, missing, and unavailable-drive states. Offer **Find replacement** after a file goes missing. Index completed files as they arrive, add a local ISRC index, and run incremental scans in the background. A generated import against 30,000 indexed-file fixtures took 0.89 seconds with the current schema and 0.02 seconds with an ISRC index. [Local scan](app/library.py) · [Local lookup](app/db.py)
 - **Carry playlists through to playback.** Show imported source order, export verified files as M3U8 and missing tracks as CSV, and show additions and removals on reimport. Use Spotify playlist snapshot IDs to skip fetching unchanged playlists. [Playlist storage and listings](app/db.py) · [Spotify snapshot guidance](https://developer.spotify.com/documentation/web-api/concepts/rate-limits#use-the-snapshot_id)
 - **Keep large libraries responsive.** Replace repeated full track-page reads with lightweight change checks and fetch detailed data when it changes. On a generated 25,000-track library, the genre-filtered read took about 130 ms versus 19 ms unfiltered before HTTP or rendering. Support accent-insensitive terms across artist, title, and album in one query. [Browser polling](app/static/app.js) · [Library queries](app/db.py)
 

@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,7 +17,7 @@ from .config import Config
 from .db import Database
 from .genre_enrichment import GenreEnrichment
 from .importers import parse_csv
-from .library import scan_library
+from .library import SCAN_INTERVAL, completion_target, location_state, scan_library
 from .liked_import import LikedSongsImport
 from .models import TrackScope
 from .service import QueueService
@@ -71,11 +72,16 @@ class CandidateInput(BaseModel):
     revision: str = Field(pattern=r'^[a-f0-9]{64}$')
 
 
+class SearchInput(BaseModel):
+    query: str = Field(max_length=500)
+
+
 class SpotifyConnection(BaseModel):
     import_liked_songs: bool = False
 
 
 STATIC = Path(__file__).parent / 'static'
+log = logging.getLogger(__name__)
 
 
 def library_shell():
@@ -98,17 +104,42 @@ def create_app(config=None, start_worker=True):
     genre_enrichment = GenreEnrichment(config, db, client)
     liked_import = LikedSongsImport(spotify, db, genre_enrichment.notify)
     scan_lock = asyncio.Lock()
+    music_roots = list(dict.fromkeys([*config.music_dirs, *([config.downloads_dir] if config.downloads_dir else [])]))
     liked_import_lock = asyncio.Lock()
     index_html = library_shell()
 
+    async def perform_scan():
+        async with scan_lock:
+            worker = asyncio.create_task(asyncio.to_thread(scan_library, db, music_roots))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                await worker
+                raise
+            finally:
+                service.wake()
+
+    async def scan_periodically():
+        while True:
+            try:
+                await perform_scan()
+            except Exception as exc:
+                log.warning('Could not scan local music: %s', type(exc).__name__)
+            await asyncio.sleep(SCAN_INTERVAL)
+
     @asynccontextmanager
     async def lifespan(app):
+        scanner = None
         if start_worker:
             service.start()
+            scanner = asyncio.create_task(scan_periodically())
         genre_enrichment.start()
         try:
             yield
         finally:
+            if scanner:
+                scanner.cancel()
+                await asyncio.gather(scanner, return_exceptions=True)
             await liked_import.stop()
             await genre_enrichment.stop()
             await service.stop()
@@ -158,7 +189,7 @@ def create_app(config=None, start_worker=True):
             'connected': bool(spotify.tokens), 'liked_songs_access': spotify.can_read_liked_songs,
             'liked_songs_import': liked_import.status(), 'redirect_uri': config.spotify_redirect_uri},
             'slskd_configured': bool(config.slskd_api_key), 'queue_error': service.last_error,
-            'music_dirs': [str(p) for p in config.music_dirs]}
+            'music_dirs': [str(p) for p in music_roots]}
 
     @app.get('/api/slskd/status')
     async def slskd_status():
@@ -283,7 +314,7 @@ def create_app(config=None, start_worker=True):
 
     @app.put('/api/settings')
     async def settings(body: SettingsInput):
-        db.set_settings(body.model_dump())
+        await asyncio.to_thread(db.set_settings, body.model_dump())
         service.wake()
         return db.settings()
 
@@ -338,9 +369,32 @@ def create_app(config=None, start_worker=True):
         return await service.recheck(track_id)
 
     @app.post('/api/tracks/{track_id}/retry')
-    async def retry(track_id: PositiveInt):
-        if not db.request_search(track_id):
+    async def retry(track_id: PositiveInt, body: SearchInput | None = None):
+        if not db.request_search(track_id, body.query.strip() if body else None):
             raise ValueError('This track is already prioritized, searching, transferring, held for a transfer check, or collected.')
+        service.wake()
+        return {'ok': True}
+
+    @app.post('/api/tracks/{track_id}/replace')
+    async def replace(track_id: PositiveInt):
+        track = db.get_track(track_id)
+        if not track or track['collection_state'] != 'missing':
+            raise ValueError('A replacement can only be searched for when the local file is missing.')
+        previous = track['local_path']
+        roots = [root.resolve() for root in music_roots]
+        path = Path(previous) if previous else None
+        if not path and track['download_transfer_id'] and config.downloads_dir and config.completion_dir:
+            target = await asyncio.to_thread(completion_target, config.downloads_dir.resolve(), config.completion_dir,
+                                             track['download_transfer_id'])
+            if target:
+                path = target[0]
+        if path:
+            if await asyncio.to_thread(location_state, path, roots) != 'missing':
+                raise ValueError('The file or its music folder changed. Scan local music to refresh its status.')
+        elif not roots or not all(root.is_dir() for root in roots):
+            raise ValueError('A music folder is unavailable. Reconnect it and scan again.')
+        if not db.request_search(track_id, replacement=True, previous_path=previous):
+            raise ValueError('The local file changed. Refresh the track before searching for a replacement.')
         service.wake()
         return {'ok': True}
 
@@ -354,14 +408,12 @@ def create_app(config=None, start_worker=True):
     async def scan():
         if scan_lock.locked():
             raise ValueError('A library scan is already running.')
-        async with scan_lock:
-            # Prevent a local match from racing with a new search claim.
-            service.dispatch_paused = True
-            try:
-                return await asyncio.to_thread(scan_library, db, config.music_dirs)
-            finally:
-                service.dispatch_paused = False
-                service.wake()
+        service.dispatch_paused = True
+        try:
+            return await perform_scan()
+        finally:
+            service.dispatch_paused = False
+            service.wake()
 
     app.mount('/static', StaticFiles(directory=STATIC), name='static')
     return app

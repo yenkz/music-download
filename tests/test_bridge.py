@@ -405,7 +405,25 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 track=self.db.get_track(1)
                 self.assertEqual(track['status'],'not_found')
                 self.assertIn(message,track['error'])
+                self.assertEqual(track['search_rejections'], {'duration': 1} if remote_results else {})
         slskd.enqueue.assert_not_awaited()
+
+    async def test_a_preference_change_during_search_cannot_auto_approve_an_excluded_file(self):
+        self.db.import_playlist('One', 'one', 'csv', [self.song])
+        self.db.set_settings({'auto_download': True})
+        self.db.request_search(1)
+        slskd = AsyncMock()
+
+        async def change_preferences(*_):
+            self.db.set_settings({'quality': 'mp3'})
+            return 'search-id', responses()
+
+        slskd.search.side_effect = change_preferences
+        await QueueService(self.db, slskd).process(self.db.claim_next())
+        self.assertEqual(self.db.get_track(1)['status'], 'not_found')
+        self.assertIsNone(self.db.get_track(1)['selected'])
+        self.db.set_settings({'quality': 'flac_mp3'})
+        self.assertEqual(self.db.get_track(1)['status'], 'review')
 
     async def test_auto_download_and_duplicate_submission_guard(self):
         self.db.import_playlist('One','one','csv',[self.song])
@@ -436,6 +454,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         service = QueueService(self.db, slskd)
         await service.sync()
         self.assertEqual(self.db.get_track(1)['status'], 'downloaded')
+        self.assertEqual(self.db.get_track(1)['collection_state'], 'finalizing')
+        self.assertEqual(self.db.library(status='downloaded')['total'], 0)
         self.assertIsNone(self.db.get_track(1)['local_path'])
 
         downloads = Path(self.directory.name).resolve() / 'music'
@@ -456,9 +476,25 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         event['localFile']['path'] = final.name
         receipt.write_text(json.dumps(event))
-        link_completed_downloads(restarted, downloads, completions)
+        file_isrc = 'XXAAA2600002'
+        tags = SimpleNamespace(get={'title': [self.song.title], 'artist': self.song.artists,
+                                    'isrc': [file_isrc]}.get, info=SimpleNamespace(length=180))
+        with patch('app.library.File', return_value=tags) as read_tags:
+            link_completed_downloads(restarted, downloads, completions)
+            scan_library(restarted, [downloads])
+            read_tags.assert_called_once_with(final, easy=True)
         self.assertEqual(restarted.get_track(1)['local_path'], str(final))
+        self.assertEqual(restarted.get_track(1)['collection_state'], 'verified')
+        self.assertEqual(restarted.library(status='downloaded')['total'], 1)
         self.assertEqual(restarted.library(compact=True)['items'][0]['local_filename'], final.name)
+        restarted.import_playlist('Different metadata', 'different', 'csv', [
+            Track('Alternate title', ['Different artist'], isrc=file_isrc),
+        ])
+        self.assertEqual(restarted.get_track(2)['local_path'], str(final))
+        with restarted.connect() as conn:
+            index = conn.execute('EXPLAIN QUERY PLAN SELECT path FROM local_files WHERE isrc=?',
+                                 (file_isrc,)).fetchone()
+            self.assertIn('local_isrc', index['detail'])
         slskd.enqueue.assert_not_awaited()
 
     async def test_search_worker_refills_while_automatic_submission_waits(self):
@@ -995,6 +1031,127 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 approved = await client.post('/api/tracks/1/download', json={'index': 0, 'revision': new})
                 self.assertEqual(approved.status_code, 202)
                 self.assertEqual(approved.json()['selected'], second[0])
+
+    async def test_review_explains_misses_and_accepts_an_edited_search(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db, service = app.state.db, app.state.service
+        db.set_settings({'fast_search': True})
+        service.slskd = AsyncMock()
+        service.slskd.search.return_value = ('search-id', responses(length=184, title='Example Song Remix'))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                         headers={'X-Local-Request': '1'}) as client:
+                imported = await client.post('/api/import/csv', files={'files': ('set.csv',
+                    b'title,artist,duration_ms\nExample Song,Example Artist,180000\nIncomplete,Example Artist,\n')})
+                self.assertEqual(imported.json()['results'][0]['missing_duration'], 1)
+                db.update(1, status='not_found')
+                self.assertEqual((await client.post('/api/tracks/1/retry',
+                    json={'query': '  Example Song FLAC  '})).status_code, 200)
+                await service.process(db.claim_next())
+                service.slskd.search.assert_awaited_once_with('Example Song FLAC', 15)
+                track = (await client.get('/api/tracks/1')).json()
+                candidate = track['candidates'][0]
+                self.assertEqual(track['search_query'], 'Example Song FLAC')
+                self.assertEqual(candidate['duration_delta'], 4)
+                self.assertEqual(candidate['version_tokens'], ['remix'])
+                self.assertTrue(candidate['free_slot'])
+                self.assertFalse(candidate['strong'])
+                await client.post('/api/tracks/1/retry', json={'query': ''})
+                service.slskd.search.reset_mock()
+                await service.process(db.claim_next())
+                self.assertEqual(service.slskd.search.await_args_list, [
+                    call('Example Artist Example Song', 7), call('Example Song', 15)])
+
+    async def test_missing_files_can_be_replaced_but_offline_files_cannot(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db = app.state.db
+        db.import_playlist('One', 'one', 'csv', [self.song])
+        root = self.config.music_dirs[0]
+        root.mkdir()
+        path = root / 'song.flac'
+        path.write_bytes(b'audio')
+        db.update(1, status='downloaded', collection_state='verified', local_path=str(path))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                         headers={'X-Local-Request': '1'}) as client:
+                await client.post('/api/queue/pause')
+                offline = root.rename(root.with_name('offline'))
+                await client.post('/api/library/scan')
+                self.assertEqual(db.get_track(1)['collection_state'], 'unavailable')
+                self.assertEqual((await client.get('/api/tracks', params={'status': 'unavailable'})).json()['total'], 1)
+                self.assertEqual((await client.post('/api/tracks/1/replace')).status_code, 400)
+                offline.rename(root)
+                with patch('app.library.File', return_value=None):
+                    await client.post('/api/library/scan')
+                self.assertEqual(db.get_track(1)['collection_state'], 'verified')
+                path.unlink()
+                await client.post('/api/library/scan')
+                self.assertEqual(db.get_track(1)['collection_state'], 'missing')
+                self.assertEqual(db.summary()['counts'].get('downloaded', 0), 0)
+                self.assertEqual((await client.post('/api/tracks/1/replace')).status_code, 200)
+                self.assertEqual(db.get_track(1)['status'], 'pending')
+                self.assertTrue(db.settings()['queue_paused'])
+
+    async def test_background_scans_reuse_tags_and_detect_a_removed_file(self):
+        from app.main import create_app
+        app = create_app(self.config)
+        db = app.state.db
+        db.import_playlist('One', 'one', 'csv', [self.song])
+        root = self.config.music_dirs[0]
+        root.mkdir()
+        path = root / 'song.flac'
+        path.write_bytes(b'audio')
+        tags = SimpleNamespace(get={'title': [self.song.title], 'artist': self.song.artists}.get,
+                               info=SimpleNamespace(length=180))
+        loop = asyncio.get_running_loop()
+        verified_twice, missing = asyncio.Event(), asyncio.Event()
+        scans = 0
+
+        def observe_scan(*args):
+            nonlocal scans
+            result = scan_library(*args)
+            scans += 1
+            state = db.get_track(1)['collection_state']
+            if scans == 2 and state == 'verified':
+                loop.call_soon_threadsafe(verified_twice.set)
+            elif state == 'missing':
+                loop.call_soon_threadsafe(missing.set)
+            return result
+
+        with (patch.object(app.state.service, 'start'),
+              patch('app.main.SCAN_INTERVAL', 0.01),
+              patch('app.main.scan_library', side_effect=observe_scan),
+              patch('app.library.File', return_value=tags) as read_tags):
+            async with app.router.lifespan_context(app):
+                await asyncio.wait_for(verified_twice.wait(), 2)
+                read_tags.assert_called_once_with(path.resolve(), easy=True)
+                path.unlink()
+                await asyncio.wait_for(missing.wait(), 2)
+        self.assertEqual(db.get_track(1)['local_path'], str(path.resolve()))
+
+    async def test_preferences_revalidate_manual_choices_and_unconfirmed_bulk_sources(self):
+        self.db.import_playlist('One', 'one', 'csv', [self.song, Track('Next Song', ['Example Artist'], duration_ms=180000)])
+        self.db.queue(track_ids=[1])
+        slskd = AsyncMock()
+        slskd.search.return_value = ('search-id', responses() + responses('mp3', 320))
+        service = QueueService(self.db, slskd)
+        await service.process(self.db.claim_next())
+        batch = self.db.prepare_bulk(TrackScope())
+        manual_revision = self.db.get_track(1)['candidate_revision']
+        streaming_revision = self.db.bulk_plan(batch['id'], 20, 0)['streaming_revision']
+        self.db.set_settings({'quality': 'mp3'})
+        with self.assertRaisesRegex(ValueError, 'file choices changed'):
+            self.db.approve_candidate(1, 0, manual_revision)
+        with self.assertRaisesRegex(ValueError, 'matches changed'):
+            self.db.confirm_bulk(batch['id'], streaming_revision, approve_remaining=True)
+        plan = self.db.bulk_plan(batch['id'], 20, 0)
+        self.assertEqual(plan['items'][0]['bulk_best']['format'], 'mp3')
+        self.assertIsNone(plan['items'][0]['bulk_fallback'])
+        self.assertEqual([item['format'] for item in self.db.get_track(1)['candidates']], ['mp3'])
+        self.db.set_settings({'quality': 'flac_mp3'})
+        self.assertEqual([item['format'] for item in self.db.get_track(1)['candidates']], ['flac', 'mp3'])
 
     async def test_pause_during_a_library_scan_stays_in_effect(self):
         from app.main import create_app
