@@ -41,6 +41,10 @@ class BulkInput(TrackScope):
     track_ids: list[PositiveInt] | None = Field(default=None, max_length=50000)
 
 
+class BulkPreparation(BulkInput):
+    download_directly: bool = False
+
+
 class QueueInput(BulkInput):
     retry: bool = False
     review_only: bool = False
@@ -325,8 +329,8 @@ def create_app(config=None, start_worker=True):
         return {'queued': count}
 
     @app.post('/api/bulk')
-    async def prepare_bulk(body: BulkInput):
-        batch = await asyncio.to_thread(db.prepare_bulk, body, body.track_ids)
+    async def prepare_bulk(body: BulkPreparation):
+        batch = await asyncio.to_thread(db.prepare_bulk, body, body.track_ids, download_directly=body.download_directly)
         service.wake()
         return batch
 

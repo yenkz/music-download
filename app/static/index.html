@@ -47,7 +47,11 @@
     <section class="library-section">
       <div class="library-heading">
         <div><h2 id="view-title">Your library</h2><p id="view-description">One track library, shared by every playlist.</p></div>
-        <div class="queue-actions"><button id="view-bulk" class="button" hidden>Download batches</button><button id="queue-all" class="button primary" disabled>Prepare downloads</button></div>
+        <div class="queue-actions">
+          <button id="view-bulk" class="button" hidden>Download batches</button>
+          <button id="download-directly" class="button" hidden disabled>Download without review</button>
+          <button id="queue-all" class="button primary" disabled>Prepare downloads</button>
+        </div>
       </div>
       <div class="toolbar">
         <div class="filters" role="group" aria-label="Track status"><button class="filter active" data-status="">All tracks</button><button class="filter" data-status="review">Review matches <span id="review-count">0</span></button><button class="filter" data-status="downloaded">Collected</button><button class="filter" data-status="not_found">Not found</button><button class="filter" data-status="failed">Failed</button></div>

@@ -840,6 +840,50 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.get_track(1)['status'], 'failed')
         self.assertEqual(db.approval_group(1, ()), [])
 
+    async def test_playlist_download_without_review_queues_only_strong_matches(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db, service = app.state.db, app.state.service
+        playlist = db.import_playlist('Test playlist', 'test', 'csv', [self.song,
+            Track('Another Song', ['Example Artist'], duration_ms=180000),
+            Track('Uncertain Song', ['Example Artist'], duration_ms=180000),
+            Track('Unselected Song', ['Example Artist'], duration_ms=180000)])
+        db.import_playlist('Other playlist', 'other', 'csv', [Track('Other Song', ['Example Artist'], duration_ms=180000)])
+        slskd = AsyncMock()
+        slskd.search.side_effect = [('saved', responses() + responses('mp3', 320)),
+                                    ('strong', responses(title='Another Song')),
+                                    ('uncertain', responses(title='Uncertain Song', length=0))]
+        service.slskd = slskd
+        db.queue(track_ids=[1], review_only=True)
+        await service.process(db.claim_next())
+        self.assertEqual(db.get_track(1)['status'], 'review')
+
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                         headers={'X-Local-Request': '1'}) as client:
+                await client.post('/api/queue/pause')
+                result = await client.post('/api/bulk', json={'playlist_id': playlist['playlist_id'],
+                    'track_ids': [1, 2, 3, 5], 'download_directly': True})
+                self.assertEqual(result.status_code, 200)
+                batch = result.json()
+                self.assertEqual(batch['total'], 3)
+                path = f"/api/bulk/{batch['id']}"
+                plan = (await client.get(path)).json()
+                self.assertEqual((plan['confirmed_count'], plan['approved'], plan['queued_searches']), (1, 1, 2))
+                self.assertIsNone(plan['streaming_revision'])
+                self.assertEqual(db.get_track(1)['bulk_fallback']['format'], 'mp3')
+                self.assertFalse(db.settings()['queue_running'])
+                self.assertTrue(db.settings()['queue_paused'])
+
+                await client.post('/api/queue/resume')
+                await service.process(db.claim_next())
+                await service.process(db.claim_next())
+                plan = (await client.get(path)).json()
+                self.assertEqual((plan['confirmed_count'], plan['approved'], plan['uncertain']), (2, 2, 1))
+                self.assertEqual([db.get_track(i)['status'] for i in range(1, 6)],
+                                 ['approved', 'approved', 'review', 'ready', 'ready'])
+                self.assertIsNone(db.get_track(3)['selected'])
+
     async def test_local_api_import_security_and_preferences(self):
         from app.main import create_app
         app=create_app(self.config,start_worker=False)

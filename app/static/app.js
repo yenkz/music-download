@@ -481,11 +481,16 @@ async function searchReplacement(id) {
 }
 
 function updateViewControls() {
-  const button = $('#queue-all');
+  const prepare = $('#queue-all');
+  const direct = $('#download-directly');
   const eligible = selected.size ? selectedDownloadable : library?.downloadable;
-  button.disabled = !library || !eligible || working.has(button);
+  const batchActionDisabled = !library || !eligible || working.has(prepare) || working.has(direct);
+  prepare.disabled = batchActionDisabled;
+  direct.hidden = playlist === null;
+  direct.disabled = direct.hidden || batchActionDisabled;
   setText('#queue-all', eligible ? `Prepare ${count(eligible, 'track')}` : 'Prepare downloads');
-  button.title = eligible ? 'Search for the best match and one fallback per track.' : 'No eligible tracks in this view.';
+  prepare.title = eligible ? 'Search for the best match and one fallback per track.' : 'No eligible tracks in this view.';
+  direct.title = eligible ? `Automatically download strong matches for ${count(eligible, 'eligible track')}.` : prepare.title;
   $('#selection-toolbar').hidden = selected.size === 0;
   setText('#selection-count', `${number(selected.size)} selected${eligible !== selected.size ? ` · ${number(eligible)} eligible` : ''}`);
   const rows = [...$('#tracks').children];
@@ -1080,7 +1085,7 @@ async function refreshBulk() {
   }
 }
 
-async function showBulk(id) {
+async function showBulk(id, {openDialog = true} = {}) {
   bulkId = id;
   bulkPage = 0;
   bulkPlan = null;
@@ -1095,7 +1100,7 @@ async function showBulk(id) {
   $('#bulk-matches').replaceChildren();
   renderBulkSwitch();
   updateBulkControls();
-  if (!$('#bulk-dialog').open) $('#bulk-dialog').showModal();
+  if (openDialog && !$('#bulk-dialog').open) $('#bulk-dialog').showModal();
   await refreshBulk();
 }
 
@@ -1319,14 +1324,20 @@ pageSizeSelect.onchange = event => {
 };
 $('#previous').onclick = () => { page = Math.max(0, page - 1); loadTracks(); };
 $('#next').onclick = () => { page++; loadTracks(); };
-$('#queue-all').onclick = () => action($('#queue-all'), async () => {
-  const body = scope();
-  if (selected.size) body.track_ids = [...selected];
-  const batch = await api('bulk', 'POST', body);
-  selected.clear();
-  await showBulk(batch.id);
-  await refresh();
-});
+function startBulk(button, {downloadDirectly = false} = {}) {
+  return action(button, async () => {
+    updateViewControls();
+    const body = {...scope(), download_directly: downloadDirectly};
+    if (selected.size) body.track_ids = [...selected];
+    const batch = await api('bulk', 'POST', body);
+    selected.clear();
+    if (downloadDirectly) toast(`${count(batch.total, 'track')} added to the batch. Strong matches will download automatically.`);
+    await showBulk(batch.id, {openDialog: !downloadDirectly});
+    await refresh();
+  });
+}
+$('#queue-all').onclick = event => startBulk(event.currentTarget);
+$('#download-directly').onclick = event => startBulk(event.currentTarget, {downloadDirectly: true});
 $('#view-bulk').onclick = () => { if (overview?.bulk_batches.length) showBulk(overview.bulk_batches[0].id); };
 $('#open-batch').onclick = () => showBulk(bulkId);
 $('#bulk-switch').onchange = event => showBulk(Number(event.target.value));

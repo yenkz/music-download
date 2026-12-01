@@ -714,7 +714,7 @@ class Database:
         with self.connect() as db:
             return db.execute(f'SELECT COUNT(*) FROM tracks t WHERE {where} AND {eligible}', (*args, *eligible_args)).fetchone()[0]
 
-    def prepare_bulk(self, scope, track_ids=None):
+    def prepare_bulk(self, scope, track_ids=None, *, download_directly=False):
         where, args = track_conditions(scope)
         eligible, eligible_args = self.bulk_eligibility(track_ids)
         with self.connect() as db:
@@ -735,7 +735,9 @@ class Database:
                 (batch_id, time.time(), *args, *eligible_args)).rowcount
             if not count:
                 raise ValueError('No eligible tracks match this view. Check the filters or open any existing bulk batch.')
-            if db.execute("SELECT 1 FROM tracks WHERE bulk_batch_id=? AND status='pending' LIMIT 1", (batch_id,)).fetchone():
+            if download_directly:
+                self._approve_bulk_sources(db, batch_id, approve_remaining=True)
+            elif db.execute("SELECT 1 FROM tracks WHERE bulk_batch_id=? AND status='pending' LIMIT 1", (batch_id,)).fetchone():
                 self.resume_queue(db)
         return {'id': batch_id, 'total': count}
 
@@ -811,12 +813,15 @@ class Database:
                 valid = not stats['searching'] and stats['ready'] and revision == self.bulk_revision(db, batch)
             if not valid:
                 raise ValueError('The matches changed. Review the refreshed batch before confirming.')
-            count = db.execute('''UPDATE tracks SET status='approved', selected=bulk_best, updated_at=?,
-                bulk_warning=CASE WHEN bulk_fallback IS NULL THEN ? END
-                WHERE bulk_batch_id=? AND status='review' AND bulk_best IS NOT NULL''', (time.time(), NO_FALLBACK_WARNING, batch_id)).rowcount
-            db.execute('UPDATE bulk_batches SET confirmed_count=?, approve_remaining=? WHERE id=?', (count, approve_remaining, batch_id))
-            self.resume_queue(db)
-            return count
+            return self._approve_bulk_sources(db, batch_id, approve_remaining=approve_remaining)
+
+    def _approve_bulk_sources(self, db, batch_id, *, approve_remaining):
+        count = db.execute('''UPDATE tracks SET status='approved', selected=bulk_best, updated_at=?,
+            bulk_warning=CASE WHEN bulk_fallback IS NULL THEN ? END
+            WHERE bulk_batch_id=? AND status='review' AND bulk_best IS NOT NULL''', (time.time(), NO_FALLBACK_WARNING, batch_id)).rowcount
+        db.execute('UPDATE bulk_batches SET confirmed_count=?, approve_remaining=? WHERE id=?', (count, approve_remaining, batch_id))
+        self.resume_queue(db)
+        return count
 
     def cancel_bulk(self, batch_id):
         with self.connect() as db:
