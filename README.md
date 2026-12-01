@@ -15,10 +15,10 @@ Download and share only files you have permission to obtain or distribute.
 - **A Soulseek username and password for searches and transfers.** If you already use another Soulseek client with that account, disconnect it before starting slskd. You can try CSV import with these fields blank.
 - **A CSV file or a Spotify developer app.** Start with CSV if you want to skip Spotify developer setup.
 
-Download and extract the source archive from the [v0.1.0 release](https://github.com/yenkz/music-download/releases/tag/v0.1.0), or use Git:
+Download and extract the source archive from the [v0.2.0 release](https://github.com/yenkz/music-download/releases/tag/v0.2.0), or use Git:
 
 ```sh
-git clone --branch v0.1.0 https://github.com/yenkz/music-download.git
+git clone --branch v0.2.0 https://github.com/yenkz/music-download.git
 cd music-download
 ```
 
@@ -193,4 +193,4 @@ The command replaces `data/app/genre-catalog.sqlite3`, so pass all sources you w
 
 </details>
 
-Development and verification notes are in [AGENTS.md](AGENTS.md). Planned improvements and benchmarks are in [ROADMAP.md](ROADMAP.md).
+Development and verification notes are in [AGENTS.md](AGENTS.md). Release history is in [CHANGELOG.md](CHANGELOG.md).
