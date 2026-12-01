@@ -228,6 +228,7 @@ function renderOverview() {
   renderNavigation();
   renderViewHeading();
   renderQueueNote();
+  renderTransferSlots();
   renderBulkSwitch();
   $('#view-bulk').hidden = !overview.bulk_batches.length;
 }
@@ -253,6 +254,16 @@ function renderQueueStages() {
     button.setAttribute('aria-pressed', String(playlist === null && criteria.status === id));
   });
   stages.hidden = !items.length;
+}
+
+function renderTransferSlots() {
+  const slots = overview.transfer_slots;
+  const line = $('#transfer-slots');
+  line.hidden = !slots || (slots.external === null && !slots.bridge && !slots.unconfirmed);
+  if (line.hidden) return;
+  const external = slots.external === null ? 'other slskd usage unavailable' : `${number(slots.external)} other slskd`;
+  const pending = slots.unconfirmed ? ` · ${number(slots.unconfirmed)} awaiting reconciliation` : '';
+  setText('#transfer-slots', `Download slots (${number(slots.daemon_limit)} total) · ${number(slots.bridge)} bridge · ${external}${pending}`);
 }
 
 function renderQueueNote() {
@@ -432,7 +443,7 @@ function trackRow(track) {
     retry.onclick = () => action(retry, () => searchTrack(track.id));
     actions.append(retry);
   }
-  if (badge.title && track.status !== 'held') {
+  if (track.status !== 'held' && (badge.title || queueStages.includes(track.status))) {
     const details = node('button', 'text-button details-button', 'Details');
     details.onclick = () => action(details, () => openTrackDetails(track.id));
     actions.append(details);
@@ -775,12 +786,21 @@ function renderTrackDetails(track) {
   source.replaceChildren(...(track.selected ? [node('h3', '', 'Selected file'), matchDetails(track.selected)] : []));
   source.hidden = !track.selected;
   const identifiers = $('#track-details-identifiers');
-  const entries = [['Batch ID', track.batch_id], ['Transfer ID', track.active_transfer_id || track.download_transfer_id]]
-    .filter(([, value]) => value);
+  const {stage_seconds, bytes_per_second, queue_position, approval_to_first_byte_seconds} = track.transfer_diagnostics || {};
+  const entries = [
+    ['Time in stage', stage_seconds == null ? null : formatDuration(Math.floor(stage_seconds))],
+    ['Average speed', bytes_per_second == null ? null : `${number(Math.round(bytes_per_second / 1024))} KiB/s`],
+    ['Peer queue position', queue_position == null ? null : number(queue_position)],
+    ['Approval to first byte observed', approval_to_first_byte_seconds == null ? null
+      : formatDuration(Math.floor(approval_to_first_byte_seconds))],
+    ['Batch ID', track.batch_id],
+    ['Transfer ID', track.active_transfer_id || track.download_transfer_id]
+  ].filter(([, value]) => value != null && value !== '');
   identifiers.replaceChildren(...entries.flatMap(([label, value]) => [node('dt', '', label), node('dd', '', value)]));
   identifiers.hidden = !entries.length;
   const held = track.status === 'held';
-  $('#track-details-slskd').hidden = !held;
+  const showSlskd = held || ['queued', 'downloading'].includes(track.status);
+  $('#track-details-slskd').hidden = !showSlskd;
   const check = $('#track-details-check');
   check.hidden = !held;
   check.onclick = () => action(check, async () => {
@@ -796,7 +816,7 @@ function renderTrackDetails(track) {
   }, message => {
     if (dialog.open && dialog.dataset.trackId === String(track.id)) setTrackDetailsError(message);
   });
-  $('.track-details-actions').hidden = !held;
+  $('.track-details-actions').hidden = !showSlskd;
 }
 
 function setTrackDetailsError(message = '') {
@@ -1283,7 +1303,10 @@ $('#settings-form').onsubmit = event => {
   const form = event.currentTarget;
   action(form.querySelector('[type="submit"]'), async () => {
     const data = Object.fromEntries(new FormData(form));
-    for (const key of ['min_bitrate', 'duration_tolerance', 'search_seconds', 'search_workers', 'max_inflight']) data[key] = Number(data[key]);
+    for (const key of ['min_bitrate', 'duration_tolerance', 'search_seconds', 'search_workers', 'max_inflight', 'peer_slot_target']) {
+      data[key] = Number(data[key]);
+    }
+    data.fast_search = form.elements.fast_search.checked;
     data.auto_download = form.elements.auto_download.checked;
     await api('settings', 'PUT', data);
     $('#settings-dialog').close();

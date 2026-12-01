@@ -30,7 +30,9 @@ class SettingsInput(BaseModel):
     duration_tolerance: int = Field(5, ge=1, le=30)
     search_seconds: int = Field(15, ge=5, le=60)
     search_workers: int = Field(2, ge=1, le=2)
+    fast_search: bool = False
     max_inflight: int = Field(40, ge=1, le=200)
+    peer_slot_target: int = Field(0, ge=0, le=200)
     auto_download: bool = False
 
 
@@ -150,7 +152,9 @@ def create_app(config=None, start_worker=True):
 
     @app.get('/api/status')
     async def status():
-        return db.summary() | {'settings': db.settings(), 'genre_jobs': db.genre_jobs(), 'spotify': {'configured': bool(config.spotify_client_id),
+        summary = db.summary()
+        return summary | {'settings': db.settings(), 'transfer_slots': service.slot_usage(summary['counts']),
+            'genre_jobs': db.genre_jobs(), 'spotify': {'configured': bool(config.spotify_client_id),
             'connected': bool(spotify.tokens), 'liked_songs_access': spotify.can_read_liked_songs,
             'liked_songs_import': liked_import.status(), 'redirect_uri': config.spotify_redirect_uri},
             'slskd_configured': bool(config.slskd_api_key), 'queue_error': service.last_error,
@@ -181,7 +185,7 @@ def create_app(config=None, start_worker=True):
         track = db.get_track(track_id)
         if track is None:
             raise ValueError('This track is no longer available.')
-        return track
+        return service.transfer_details(track)
 
     @app.post('/api/tracks/selection')
     async def selected_tracks(body: TrackSelectionInput):

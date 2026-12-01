@@ -2,19 +2,22 @@ import asyncio
 import logging
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
+
+import httpx
 
 from .config import DEFAULT_DOWNLOAD_SLOTS
 from .library import link_completed_downloads
 from .matching import rank_candidates
 from .slskd import (DOWNLOAD_INTERRUPTED, DOWNLOAD_REQUEST_LIMIT, REMOTE_ENQUEUE_TIMEOUT,
-                    SearchUnavailable, SubmissionRejected, transfer_cancelled, transfer_status)
+                    SearchUnavailable, SlskdError, SubmissionRejected, transfer_cancelled, transfer_status)
 
 
 log = logging.getLogger(__name__)
 DOWNLOAD_BATCH_SIZE = 5
 INTERACTIVE_STREAK_LIMIT = 3
 SUBMISSION_REPLAY_DELAY = 90
+FIRST_PASS_SECONDS = 7
 
 
 def track_transfer(track, transfers):
@@ -65,6 +68,9 @@ class QueueService:
         self.submissions = set()
         self.sending = {}
         self.occupied_peers = set()
+        self.external_peer_counts = Counter()
+        self.external_downloads = None
+        self.transfer_samples = {}
         self.task = None
         self.sync_task = None
         self.last_error = None
@@ -131,18 +137,48 @@ class QueueService:
     def transfer_limit(self, settings):
         return max(0, min(settings['max_inflight'], self.available_download_slots) - len(self.uncertain_slots))
 
+    def slot_usage(self, counts):
+        return {'bridge': sum(counts.get(status, 0) for status in ('submitting', 'queued', 'downloading')),
+                'external': self.external_downloads, 'unconfirmed': len(self.uncertain_slots),
+                'daemon_limit': self.download_slots}
+
+    def transfer_details(self, track):
+        if track is None:
+            return None
+        diagnostics = {}
+        if track['stage_started_at'] is not None:
+            diagnostics['stage_seconds'] = max(0, time.time() - track['stage_started_at'])
+        if track['selected'] and track['approved_at'] is not None and track['first_byte_at'] is not None:
+            diagnostics['approval_to_first_byte_seconds'] = max(0, track['first_byte_at'] - track['approved_at'])
+        sample = self.transfer_samples.get(track['id'])
+        if sample and track['active_transfer_id'] == sample.get('id') and track['status'] == transfer_status(sample):
+            if track['status'] == 'downloading' and (sample.get('averageSpeed') or 0) > 0:
+                diagnostics['bytes_per_second'] = sample['averageSpeed']
+            if track['status'] == 'queued' and (sample.get('placeInQueue') or 0) > 0:
+                diagnostics['queue_position'] = sample['placeInQueue']
+        return track | {'transfer_diagnostics': diagnostics}
+
     def schedule(self, settings):
         if self.dispatch_paused:
             return
         capacity = 0 if self.reconciling_transfers else self.transfer_limit(settings) - self.db.active_count()
+        target = settings['peer_slot_target']
+        peer_counts = self.external_peer_counts.copy()
+        if target and capacity > 0:
+            peer_counts.update(self.db.active_peer_counts())
         while capacity > 0 and len(self.submissions) < DOWNLOAD_REQUEST_LIMIT:
+            saturated = [peer for peer, slots in peer_counts.items() if target and slots >= target]
             approved = self.db.approval_group(min(DOWNLOAD_BATCH_SIZE, capacity), self.sending.values(), self.occupied_peers,
-                prefer_interactive=self.interactive_submission_streak < INTERACTIVE_STREAK_LIMIT)
+                prefer_interactive=self.interactive_submission_streak < INTERACTIVE_STREAK_LIMIT, saturated_peers=saturated)
             if not approved:
                 break
+            peer = approved[0]['selected']['username']
+            if target and peer_counts[peer] < target:
+                approved = approved[:target - peer_counts[peer]]
             selections = [(track, track['selected']) for track in approved]
             started = self.db.start_submissions(selections, str(uuid.uuid4()), self.transfer_limit(settings))
             self.launch_submission(started)
+            peer_counts[peer] += len(started)
             self.interactive_submission_streak = self.interactive_submission_streak + 1 if started[0]['interactive'] else 0
             capacity -= len(started)
 
@@ -156,10 +192,22 @@ class QueueService:
     async def process(self, track):
         try:
             settings = self.db.settings()
-            artist = track['artists'][0]
-            search_id, responses = await self.slskd.search(artist+' '+track['title'], settings['search_seconds'])
+            title = track['title']
+            seconds = settings['search_seconds']
+            first_pass = min(FIRST_PASS_SECONDS, seconds - 1) if settings['fast_search'] and seconds > 5 else seconds
+            search_id, responses = await self.slskd.search(f"{track['artists'][0]} {title}", first_pass)
             candidates = rank_candidates(track, responses, settings)
             error = None
+            if first_pass < seconds and not (candidates and candidates[0]['strong']):
+                try:
+                    search_id, deeper_responses = await self.slskd.search(title, seconds)
+                except (SlskdError, httpx.HTTPError):
+                    if not candidates:
+                        raise
+                    error = 'The deeper search could not finish. Showing the saved first-pass matches.'
+                else:
+                    responses = responses + deeper_responses
+                    candidates = rank_candidates(track, responses, settings)
             if not candidates:
                 error = ('No Soulseek peers returned files for this search. Try again or increase the search time in Preferences.'
                          if not any(peer.get('files') for peer in responses)
@@ -228,6 +276,8 @@ class QueueService:
 
     def apply_transfer(self, track, transfer):
         status = transfer_status(transfer)
+        if track['approved_at'] is not None and track['first_byte_at'] is None and (transfer.get('bytesTransferred') or 0) > 0:
+            self.db.observe_first_byte(track)
         if status == 'failed':
             self.fail_transfer(track, transfer.get('exception') or 'Transfer failed.', use_fallback=not transfer_cancelled(transfer))
         else:
@@ -275,7 +325,7 @@ class QueueService:
             except Exception as exc:
                 log.warning('Transfer check failed: %s', type(exc).__name__)
                 raise ValueError('Could not check the existing transfer. Check the slskd connection and try again.') from exc
-        return self.db.get_track(track_id)
+        return self.transfer_details(self.db.get_track(track_id))
 
     async def sync(self, *, check_track_id=None):
         async with self.transfer_check_lock:
@@ -284,6 +334,8 @@ class QueueService:
                 check_error = await self.sync_transfers(check_track_id)
             except Exception:
                 self.available_download_slots = 0
+                self.external_downloads = None
+                self.transfer_samples = {}
                 raise
             finally:
                 self.reconciling_transfers = False
@@ -311,6 +363,7 @@ class QueueService:
         latest_by_source = {}
         active_by_source = defaultdict(list)
         active_transfers = []
+        active_transfer_ids = set()
         for transfer in transfers:
             by_batch[transfer.get('batchId')].append(transfer)
             identity = transfer.get('id')
@@ -320,9 +373,11 @@ class QueueService:
             requested = transfer.get('requestedAt')
             if requested and (source not in latest_by_source or requested > latest_by_source[source]['requestedAt']):
                 latest_by_source[source] = transfer
-            if transfer_status(transfer) in ('queued', 'downloading'):
+            if transfer_status(transfer) in ('queued', 'downloading') and identity not in active_transfer_ids:
                 active_transfers.append(transfer)
                 active_by_source[source].append(transfer)
+                if identity:
+                    active_transfer_ids.add(identity)
 
         matched = {}
         owners = {track['active_transfer_id']: track['id'] for track in tracks if track['active_transfer_id']}
@@ -409,8 +464,11 @@ class QueueService:
         active_ids = self.db.active_ids()
         bridge_files = {transfer_key(transfer) for track_id, transfer in matched.items() if track_id in active_ids}
         self.occupied_peers = {t['username'] for t in active_transfers if t.get('username')}
-        other_downloads = sum(transfer_key(transfer) not in bridge_files for transfer in active_transfers)
-        self.available_download_slots = max(0, self.download_slots - other_downloads)
+        self.external_peer_counts = Counter(t.get('username') for t in active_transfers if transfer_key(t) not in bridge_files)
+        self.external_downloads = self.external_peer_counts.total()
+        self.available_download_slots = max(0, self.download_slots - self.external_downloads)
+        self.transfer_samples = {track_id: transfer for track_id, transfer in matched.items()
+                                 if transfer.get('id') and track_id in active_ids}
         self.uncertain_slots.difference_update(reserved)
         self.last_error = None
 

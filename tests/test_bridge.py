@@ -6,7 +6,7 @@ from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 import uuid
 
 import httpx
@@ -240,6 +240,17 @@ class MatchingTests(unittest.TestCase):
         self.assertFalse(rank_candidates(match, responses(title='Example Song Part Two'), DEFAULT_SETTINGS)[0]['strong'])
         self.assertTrue(rank_candidates(match, responses(title='01 - Example Artist - Example Song'), DEFAULT_SETTINGS)[0]['strong'])
 
+    def test_shortlist_preserves_a_strong_result_from_an_independent_peer(self):
+        primary = responses()[0]
+        primary['files'] = [primary['files'][0] | {'filename': rf'Album {i}\Example Artist\Example Song.flac'}
+                            for i in range(35)]
+        alternate = responses('mp3', 320)[0] | {'username': 'alternate'}
+        options = rank_candidates(track_dict(), [primary, alternate], DEFAULT_SETTINGS)
+        self.assertEqual(len(options), 30)
+        self.assertEqual(options[0]['username'], 'peer')
+        self.assertEqual(options[-1]['username'], 'alternate')
+        self.assertTrue(options[-1]['strong'])
+
 
 class IntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -337,6 +348,49 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.get_track(1)['status'],'review')
         self.assertTrue(self.db.get_track(1)['candidates'][0]['strong'])
         slskd.enqueue.assert_not_awaited()
+
+    async def test_fast_search_finishes_on_a_strong_match(self):
+        self.db.import_playlist('One', 'one', 'csv', [self.song])
+        self.db.request_search(1)
+        self.db.set_settings({'fast_search': True})
+        slskd = AsyncMock()
+        slskd.search.return_value = ('fast-id', responses())
+        await QueueService(self.db, slskd).process(self.db.claim_next())
+        slskd.search.assert_awaited_once_with('Example Artist Example Song', 7)
+        self.assertEqual(self.db.get_track(1)['search_id'], 'fast-id')
+        self.assertEqual(self.db.get_track(1)['status'], 'review')
+
+    async def test_deeper_search_merges_matches_and_preserves_recording_checks(self):
+        self.db.import_playlist('One', 'one', 'csv', [self.song])
+        self.db.set_settings({'fast_search': True})
+        slskd = AsyncMock()
+        slskd.search.side_effect = [
+            ('fast-id', responses(length=0) + responses(title='Example Song Remix')),
+            ('deep-id', responses() + responses(length=400) + [
+                responses('mp3', 320)[0] | {'username': 'alternate'}]),
+        ]
+        prepared = self.db.prepare_bulk(TrackScope())
+        plan = self.db.bulk_plan(prepared['id'], 10, 0)
+        self.db.confirm_bulk(prepared['id'], plan['streaming_revision'], approve_remaining=True)
+        await QueueService(self.db, slskd).process(self.db.claim_next())
+        self.assertEqual(slskd.search.await_args_list, [call('Example Artist Example Song', 7), call('Example Song', 15)])
+        track = self.db.get_track(1)
+        self.assertEqual((track['status'], track['search_id']), ('approved', 'deep-id'))
+        self.assertEqual(track['bulk_fallback']['username'], 'alternate')
+        self.assertEqual([item['strong'] for item in track['candidates']], [True, True, False])
+
+    async def test_failed_deeper_search_keeps_first_pass_review_results(self):
+        self.db.import_playlist('One', 'one', 'csv', [self.song])
+        self.db.request_search(1)
+        self.db.set_settings({'fast_search': True, 'search_seconds': 6})
+        slskd = AsyncMock()
+        slskd.search.side_effect = [('fast-id', responses(length=0)), SlskdError('Unavailable')]
+        await QueueService(self.db, slskd).process(self.db.claim_next())
+        self.assertEqual(slskd.search.await_args_list, [call('Example Artist Example Song', 5), call('Example Song', 6)])
+        track = self.db.get_track(1)
+        self.assertEqual((track['status'], track['search_id']), ('review', 'fast-id'))
+        self.assertIn('deeper search could not finish', track['error'])
+        self.assertFalse(track['candidates'][0]['strong'])
 
     async def test_empty_search_is_distinguished_from_rejected_matches(self):
         self.db.import_playlist('One','one','csv',[self.song])
@@ -766,6 +820,17 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status['total'],1)
                 self.assertEqual(status['settings']['min_bitrate'],320)
                 self.assertNotIn(self.config.slskd_api_key,json.dumps(status))
+                self.assertEqual(status['transfer_slots']['bridge'], 0)
+                self.assertIsNone(status['transfer_slots']['external'])
+                self.assertFalse(status['settings']['fast_search'])
+                self.assertEqual(status['settings']['peer_slot_target'], 0)
+                headers = {'X-Local-Request': '1'}
+                updated = await client.put('/api/settings', headers=headers, json={'fast_search': True, 'peer_slot_target': 2})
+                self.assertEqual(updated.status_code, 200)
+                self.assertTrue(updated.json()['fast_search'])
+                self.assertEqual(updated.json()['peer_slot_target'], 2)
+                rejected = await client.put('/api/settings', headers=headers, json={'peer_slot_target': -1})
+                self.assertEqual(rejected.status_code, 422)
 
     async def test_library_shell_versions_assets_and_find_accepts_ready_tracks(self):
         from app.main import create_app

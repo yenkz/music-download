@@ -49,6 +49,7 @@
 .queue-heading h3 { font-size: 13px; padding-top: 6px; }
 #queue-note { color: #5d583f; font-size: 11px; line-height: 1.5; margin-top: 4px; overflow-wrap: anywhere; }
 .queue-stages { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+#transfer-slots { color: #56634e; font-size: 11px; line-height: 1.5; margin-top: 8px; }
 .queue-stage {
   display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 8px; border-radius: 6px;
   border: 1px solid #d5deca; background: #fff; color: #425238; font-size: 11px;

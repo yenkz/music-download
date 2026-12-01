@@ -26,14 +26,14 @@ def rank_candidates(track: dict, responses: list[dict], settings: dict) -> list[
     artist = normalize(track['artists'][0])
     expected_versions = set(title.split()) & VERSIONS
     quality = settings['quality']
-    candidates, seen = [], set()
+    candidates = []
     for peer in responses:
         username = peer.get('username', '')
         if not username:
             continue
         for file in peer.get('files', []):
             filename = file.get('filename', '')
-            if file.get('isLocked') or not file.get('size') or (username, filename) in seen:
+            if file.get('isLocked') or not file.get('size'):
                 continue
             path = PureWindowsPath(filename)
             extension = path.suffix.casefold().lstrip('.')
@@ -62,7 +62,18 @@ def rank_candidates(track: dict, responses: list[dict], settings: dict) -> list[
                 'format': extension, 'bitrate': bitrate, 'length': length, 'duration_delta': round(delta, 1) if delta is not None else None,
                 'free_slot': peer.get('hasFreeUploadSlot', False), 'queue_length': peer.get('queueLength', 0),
                 'upload_speed': peer.get('uploadSpeed', 0), 'score': score, 'strong': strong})
-            seen.add((username, filename))
     candidates.sort(key=lambda c: (c['strong'], c['score'], quality == 'flac_mp3' and c['format'] == 'flac',
                                      c['free_slot'], -c['queue_length'], c['upload_speed']), reverse=True)
-    return candidates[:30]
+    unique = {}
+    for candidate in candidates:
+        unique.setdefault((candidate['username'], candidate['filename']), candidate)
+    ranked = list(unique.values())
+    shortlist = ranked[:30]
+    if len(ranked) > len(shortlist) and shortlist[-1]['strong']:
+        best_peer = shortlist[0]['username']
+        if all(candidate['username'] == best_peer for candidate in shortlist):
+            fallback = next((candidate for candidate in ranked[30:]
+                             if candidate['strong'] and candidate['username'] != best_peer), None)
+            if fallback:
+                shortlist[-1] = fallback
+    return shortlist

@@ -20,15 +20,15 @@ The review found that an individual **Find** could join the end of a large bulk 
 - Find and Download can add work while the queue is paused. **Resume queue** starts dispatching it.
 - Individual approval validates the saved search revision before accepting the selected file. A stale review prompts the user to reopen the current results.
 
-## Next performance experiments
+### Fast search followed by a deeper pass
 
-### Test a fast search followed by a deeper pass
-
-Two workers using full 15-second windows can search about eight tracks per minute, or 12½ minutes for 100 tracks before overhead. The pinned daemon supports two concurrent searches and saves peer candidate details at finalization. Compare the current search with a completed 5–8 second first pass, then try one longer search with an alternate query for unresolved tracks. Preserve a strong result from a different peer before limiting the list to 30. A generated case with 30 strong FLAC results from one peer crowded out the only independent fallback. [Bridge search](app/slskd.py) · [Matching](app/matching.py) · [slskd search limit](https://github.com/slskd/slskd/blob/0.26.2/src/slskd/Program.cs#L650-L658) · [slskd finalization](https://github.com/slskd/slskd/blob/0.26.2/src/slskd/Search/SearchService.cs#L264-L331)
+- **Fast first-pass search** is off by default. When enabled, it uses a finalized search of up to 7 seconds, then one full-window title-only search if the first pass has no strong match. Both passes use the same recording checks.
+- The 30-result shortlist preserves a strong source from a second peer when one is available. The first-pass experiment can miss fallbacks that would have arrived later. [Queue service](app/service.py) · [Matching](app/matching.py) · [slskd finalization](https://github.com/slskd/slskd/blob/0.26.2/src/slskd/Search/SearchService.cs#L264-L331)
 
 ### Spread download capacity across peers
 
-Add time in stage, throughput, queue position when reported, and a breakdown of bridge versus external slskd slot usage. Use those measurements to test a soft per-peer limit across approved sources at the same total capacity. Compare approval-to-first-byte and verified files per minute. Measure transfer reconciliation payload and duration with a large daemon history before changing its polling strategy. [Peer selection](app/db.py) · [Transfer reconciliation](app/service.py)
+- The queue shows bridge and other slskd slot usage. Track details show time in stage, average speed, peer queue position when reported, and elapsed time from approval to the first observed byte.
+- **Preferred slots per peer** is off by default. A positive target spreads approved files across peers within each priority group while allowing a busy peer to use remaining capacity. The scheduler uses the approved sources and existing global slot limits. [Peer selection](app/db.py) · [Transfer reconciliation](app/service.py) · [slskd transfer reporting](https://github.com/slskd/slskd/blob/0.26.2/src/slskd/Transfers/Downloads/DownloadService.cs)
 
 ## Workflow improvements
 
@@ -39,4 +39,25 @@ Add time in stage, throughput, queue position when reported, and a breakdown of 
 
 ## Benchmark
 
-Use the same representative mix of common recordings, rare edits, and imports with incomplete metadata to compare search and scheduling changes. Record time to first strong match, strong-match coverage, wrong-version rate, independent fallback coverage, approval-to-first-byte, and verified files per minute. Report medians and slow cases, including time lost to peer queues. The initial review passed 57 mocked tests. The timing figures above come from generated local fixtures, and live Soulseek throughput remains to be measured.
+Generated fixtures exercised the bridge worker, scheduler, and completion linker. Search windows and peer transfer times were simulated.
+
+| Search result on 100 tracks | 15-second baseline | Fast first pass |
+| --- | ---: | ---: |
+| First strong match | 15 s | 7 s |
+| All searches finished with two workers | 750 s | 650 s |
+| Median / 90th percentile search time for strong matches, measured from dispatch | 15 / 15 s | 7 / 22 s |
+| Tracks with a strong match | 80 | 80 |
+| Tracks with an independent strong fallback | 80 | 50 |
+| Wrong versions among strong matches | 0 | 0 |
+
+The fixture contained 60 common recordings, 20 rare live versions, 10 tracks with missing durations, and 10 with only a wrong-version result. Thirty common recordings had a second source that arrived after the first pass.
+
+| Transfer result on 14 approved files and four total slots | Peer target off | Two slots per peer |
+| --- | ---: | ---: |
+| Median / 90th percentile approval to first observed byte | 82.5 / 200 s | 40 / 200 s |
+| Verified files in the first minute | 2 | 7 |
+| Verified files over the full run | 3.43/min | 3.43/min |
+
+Three peers served one file each at a time, with eight approvals going to the slowest peer. Both runs took 245 seconds, and the slowest file waited 215 seconds for its first byte. Verification used size-checked completion events and temporary files.
+
+In 12 reconciliation passes against a mocked slskd download listing, 1,000 history rows produced a 0.56 MB response and took 3.7 ms median (4.9 ms maximum). At 25,000 rows, the response was 13.4 MB and reconciliation took 62.9 ms median (84.2 ms maximum). The measurement covered local JSON decoding and bridge reconciliation. The working poll interval remains about five seconds. Live Soulseek timing and daemon response latency remain to be measured.

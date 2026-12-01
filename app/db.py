@@ -10,7 +10,8 @@ from .slskd import DOWNLOAD_INTERRUPTED, REMOTE_ENQUEUE_TIMEOUT
 
 
 DEFAULT_SETTINGS = {'quality': 'flac_mp3', 'min_bitrate': 320, 'duration_tolerance': 5,
-                    'search_seconds': 15, 'search_workers': 2, 'max_inflight': 40,
+                    'search_seconds': 15, 'search_workers': 2, 'fast_search': False,
+                    'max_inflight': 40, 'peer_slot_target': 0,
                     'auto_download': False, 'queue_running': False, 'queue_paused': False}
 ACTIVE_TRANSFERS = "('submitting','queued','downloading')"
 TRACKED_TRANSFERS = "('submitting','queued','downloading','held')"
@@ -119,12 +120,23 @@ class Database:
                          'bulk_search': 'INTEGER NOT NULL DEFAULT 0', 'download_transfer_id': 'TEXT',
                          'interactive': 'INTEGER NOT NULL DEFAULT 0', 'hold_reason': 'TEXT',
                          'active_transfer_id': 'TEXT', 'submission_replays': 'INTEGER NOT NULL DEFAULT 0',
-                         'submission_size': 'INTEGER NOT NULL DEFAULT 0'}
+                         'submission_size': 'INTEGER NOT NULL DEFAULT 0',
+                         'stage_started_at': 'REAL', 'approved_at': 'REAL', 'first_byte_at': 'REAL'}
             for name, definition in additions.items():
                 if name not in columns:
                     db.execute(f'ALTER TABLE tracks ADD COLUMN {name} {definition}')
             db.execute('CREATE INDEX IF NOT EXISTS tracks_bulk ON tracks(bulk_batch_id, id)')
             db.execute('CREATE INDEX IF NOT EXISTS tracks_queue_priority ON tracks(status, interactive, id)')
+            # Progress and metadata writes can change updated_at within a stage.
+            db.execute(f'''CREATE TRIGGER IF NOT EXISTS track_stage_changed AFTER UPDATE OF status ON tracks
+                WHEN OLD.status != NEW.status BEGIN
+                    UPDATE tracks SET stage_started_at=(julianday('now') - 2440587.5) * 86400,
+                        approved_at=CASE WHEN NEW.status='approved' AND OLD.status NOT IN {TRACKED_TRANSFERS}
+                            THEN NEW.updated_at ELSE OLD.approved_at END,
+                        first_byte_at=CASE WHEN NEW.status='approved' AND OLD.status NOT IN {TRACKED_TRANSFERS}
+                            THEN NULL ELSE OLD.first_byte_at END
+                    WHERE id=NEW.id;
+                END''')
             bulk_columns = {row['name'] for row in db.execute('PRAGMA table_info(bulk_batches)')}
             if 'approve_remaining' not in bulk_columns:
                 db.execute('ALTER TABLE bulk_batches ADD COLUMN approve_remaining INTEGER NOT NULL DEFAULT 0')
@@ -467,7 +479,8 @@ class Database:
     def transfer_tracks(self):
         with self.connect() as db:
             return [self.decode(row) for row in db.execute(f'''SELECT id, status, selected, batch_id, error, progress,
-                hold_reason, active_transfer_id, bulk_best, bulk_fallback, submission_replays, submission_size, updated_at
+                hold_reason, active_transfer_id, bulk_best, bulk_fallback, submission_replays, submission_size, updated_at,
+                approved_at, first_byte_at
                 FROM tracks WHERE status IN {TRACKED_TRANSFERS}''')]
 
     def active_ids(self):
@@ -478,6 +491,17 @@ class Database:
         with self.connect() as db:
             return db.execute(f'SELECT COUNT(*) FROM tracks WHERE status IN {ACTIVE_TRANSFERS}').fetchone()[0]
 
+    def active_peer_counts(self):
+        with self.connect() as db:
+            return dict(db.execute(f"""SELECT json_extract(selected,'$.username') AS peer, COUNT(*)
+                FROM tracks WHERE status IN {ACTIVE_TRANSFERS} GROUP BY peer"""))
+
+    def observe_first_byte(self, track):
+        with self.connect() as db:
+            db.execute(f'''UPDATE tracks SET first_byte_at=?
+                WHERE id=? AND batch_id=? AND status IN {TRACKED_TRANSFERS} AND first_byte_at IS NULL''',
+                (time.time(), track['id'], track['batch_id']))
+
     def hold_transfer(self, track, reason, message):
         with self.connect() as db:
             db.execute(f"""UPDATE tracks SET status='held', hold_reason=?, error=?
@@ -485,16 +509,18 @@ class Database:
                 AND (status!='held' OR hold_reason IS NOT ? OR error IS NOT ?)""",
                 (reason, message, track['id'], track['batch_id'], reason, message))
 
-    def approval_group(self, limit, busy_peers, occupied_peers=(), *, prefer_interactive=True):
+    def approval_group(self, limit, busy_peers, occupied_peers=(), *, prefer_interactive=True, saturated_peers=()):
         with self.connect() as db:
             rows = db.execute("""SELECT * FROM tracks WHERE status='approved'
                 AND (json_extract(selected,'$.username'), interactive) = (
                     SELECT json_extract(selected,'$.username'), interactive FROM tracks WHERE status='approved'
                     AND json_extract(selected,'$.username') NOT IN (SELECT value FROM json_each(?))
                     ORDER BY (interactive=?) DESC, json_extract(selected,'$.username') IN (SELECT value FROM json_each(?)),
+                        json_extract(selected,'$.username') IN (SELECT value FROM json_each(?)),
                         COALESCE(json_extract(selected,'$.free_slot'), 0) DESC, id LIMIT 1
                 ) ORDER BY id LIMIT ?""",
-                (json.dumps(list(busy_peers)), prefer_interactive, json.dumps(list(occupied_peers)), limit))
+                (json.dumps(list(busy_peers)), prefer_interactive, json.dumps(list(saturated_peers)),
+                 json.dumps(list(occupied_peers)), limit))
             tracks, filenames = [], set()
             for row in rows:
                 track = self.decode(row)

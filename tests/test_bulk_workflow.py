@@ -2,7 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from app.db import Database
 from app.models import Track, TrackScope
@@ -105,6 +105,80 @@ class BulkWorkflowTests(unittest.TestCase):
 
 
 class BulkSchedulingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_soft_peer_target_counts_external_slots_and_allows_overflow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / 'library.sqlite3')
+            db.import_playlist('Test', 'test', 'csv', [Track(f'Song {n}', ['Artist']) for n in range(1, 6)])
+            for track_id, candidate in enumerate((BEST, BEST, BEST, FALLBACK, FALLBACK), start=1):
+                db.update(track_id, status='approved', selected=candidate | {'filename': f'{track_id}.flac'})
+            db.set_settings({'peer_slot_target': 2})
+            slskd = AsyncMock()
+            remote = {'id': 'outside', 'username': BEST['username'], 'state': 'InProgress'}
+            transfers = [remote]
+            slskd.downloads.side_effect = lambda **_: list(transfers)
+
+            def enqueue(candidates, batch_id):
+                files = [source | {'id': source['filename'], 'batchId': batch_id, 'state': 'Queued'}
+                         for source in candidates]
+                transfers.extend(files)
+                return {'transfers': files}
+
+            slskd.enqueue.side_effect = enqueue
+            service = QueueService(db, slskd, download_slots=4)
+            await service.sync()
+            service.schedule(db.settings())
+            await asyncio.gather(*service.submissions)
+            self.assertEqual([[source['filename'] for source in call.args[0]] for call in slskd.enqueue.await_args_list],
+                             [['4.flac', '5.flac'], ['1.flac']])
+            await service.sync()
+            self.assertEqual(service.slot_usage(db.summary()['counts']),
+                             {'bridge': 3, 'external': 1, 'unconfirmed': 0, 'daemon_limit': 4})
+
+            transfers.remove(remote)
+            db.set_settings({'peer_slot_target': 1})
+            await service.sync()
+            service.schedule(db.settings())
+            await asyncio.gather(*service.submissions)
+            self.assertEqual([source['filename'] for source in slskd.enqueue.await_args.args[0]], ['2.flac'])
+            self.assertEqual(db.active_count(), 4)
+            self.assertEqual(db.get_track(3)['status'], 'approved')
+
+    async def test_transfer_diagnostics_follow_the_matched_file_and_persist_timing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / 'library.sqlite3')
+            db.import_playlist('Test', 'test', 'csv', [Track('Song', ['Artist'])])
+            db.update(1, status='approved', selected=BEST)
+            approved = db.get_track(1)
+            self.assertIsNotNone(approved['stage_started_at'])
+            db.start_submissions([(approved, BEST)], 'batch', 1)
+            slskd = AsyncMock()
+            queued = BEST | {'batchId': 'batch', 'id': 'file', 'state': 'Queued, Remotely', 'placeInQueue': 7}
+            slskd.downloads.return_value = [queued]
+            service = QueueService(db, slskd, download_slots=1)
+            await service.sync()
+            metrics = service.transfer_details(db.get_track(1))['transfer_diagnostics']
+            self.assertEqual(metrics['queue_position'], 7)
+            self.assertGreaterEqual(metrics['stage_seconds'], 0)
+            self.assertNotIn('approval_to_first_byte_seconds', metrics)
+
+            active = queued | {'state': 'InProgress', 'averageSpeed': 4096, 'bytesTransferred': 2048, 'percentComplete': 1}
+            slskd.downloads.return_value = [active]
+            with patch('app.db.time.time', return_value=approved['approved_at'] + 34):
+                await service.sync()
+            downloading = db.get_track(1)
+            self.assertEqual(downloading['first_byte_at'], approved['approved_at'] + 34)
+
+            active['percentComplete'] = 35
+            restarted = QueueService(Database(db.path), slskd, download_slots=1)
+            await restarted.sync()
+            updated = db.get_track(1)
+            self.assertEqual(updated['progress'], 35)
+            self.assertEqual(updated['stage_started_at'], downloading['stage_started_at'])
+            metrics = restarted.transfer_details(updated)['transfer_diagnostics']
+            self.assertEqual(metrics['approval_to_first_byte_seconds'], 34)
+            self.assertEqual(metrics['bytes_per_second'], 4096)
+            self.assertNotIn('queue_position', metrics)
+
     async def test_next_slot_favors_available_peers(self):
         with tempfile.TemporaryDirectory() as directory:
             db = Database(Path(directory) / 'library.sqlite3')

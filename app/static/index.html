@@ -139,6 +139,7 @@
           <button id="pause-queue" class="button compact">Pause queue</button>
         </div>
         <div id="queue-stages" class="queue-stages" role="group" aria-label="Queue stages across the library" hidden></div>
+        <p id="transfer-slots" hidden></p>
       </section>
       <div id="batch-banner" class="batch-banner" hidden>
         <div><strong id="batch-banner-name"></strong><p id="batch-banner-state" role="status"></p></div>
@@ -174,7 +175,9 @@
     <form id="settings-form"><label>Preferred format<select name="quality"><option value="flac_mp3">FLAC first, then MP3</option><option value="mp3">MP3 only</option><option value="any">Any supported audio format</option></select></label>
       <div class="form-grid"><label>Minimum MP3 bitrate<select name="min_bitrate"><option value="320">320 kbps</option><option value="256">256 kbps</option><option value="192">192 kbps</option><option value="0">Any bitrate</option></select></label><label>Duration tolerance (seconds)<input name="duration_tolerance" type="number" min="1" max="30" required></label></div>
       <div class="form-grid"><label>Search time (seconds)<input name="search_seconds" type="number" min="5" max="60" required></label><label>Parallel searches<select name="search_workers"><option value="1">1</option><option value="2">2</option></select></label></div>
+      <label class="switch-label"><input name="fast_search" type="checkbox"><span><b>Fast first-pass search</b><small>Search for up to 7 seconds first. If there is no strong match, search by title for the full search time.</small></span></label>
       <label>Maximum queued / active transfers<input name="max_inflight" type="number" min="1" max="200" required><small>Approved downloads wait in the bridge until slskd has a free slot.</small></label>
+      <label>Preferred slots per peer<input name="peer_slot_target" type="number" min="0" max="200" required><small>Set 0 to disable. When enabled, the bridge favors approved sources below this target and can exceed it when capacity would go unused.</small></label>
       <label class="switch-label"><input name="auto_download" type="checkbox"><span><b>Auto-download strong matches from individual searches</b><small>Requires title, primary artist, version, and duration matches. Bulk downloads require one confirmation.</small></span></label>
       <div class="settings-info"><b>Spotify setup</b><p>Set your Client ID in <code>.env</code> and register this redirect URI in the Spotify developer dashboard:</p><code id="redirect-uri"></code><p>PKCE login uses no client secret.</p><b>Local music folders</b><p id="music-dirs"></p></div>
       <div class="dialog-actions"><button id="spotify-disconnect" class="text-button" type="button">Disconnect Spotify</button><button class="button primary" type="submit">Save preferences</button></div>

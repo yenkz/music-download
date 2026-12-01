@@ -85,9 +85,14 @@ Reimporting a Spotify playlist or Liked Songs refreshes its membership. Local Sp
 2. Try a single track. Click **Find** on its row to prioritize its search. When candidates are ready, click **Review**, check the filename, duration, and format, and click **Download** on the source you want. The bridge saves your choice and prioritizes it when a transfer slot opens.
 3. For a batch, use search or **Filters** to narrow the playlist. Click **Apply filters**. **Prepare** includes eligible tracks across all pages of that view. Check individual tracks first to limit preparation to your selection.
 4. Review the sources, then confirm. **Confirm as matches are found** approves strong matches while searches are still running. You can also wait for the full list and approve it after reviewing the sources. A confirmed transfer gets one fallback attempt when a fallback exists and the first attempt definitively fails.
-5. Use the queue counts to see what is waiting to search, approved, queued in slskd, downloading, or held for a transfer check. **Download batches → Needs attention** shows tracks that need review or have transfer errors. Completed files appear in your downloads folder. Open **Details** on a track for its linked filename.
+5. Use the queue counts to see what is waiting to search, approved, queued in slskd, downloading, or held for a transfer check. The queue also shows slots used by the bridge and other slskd transfers. Open **Details** for time in the current stage, average download speed, and peer queue position when slskd reports it. **Download batches → Needs attention** shows tracks that need review or have transfer errors. Completed files appear in your downloads folder, with the linked filename in **Details**.
 
 The default preference is FLAC first, then MP3 at 320 kbps. Change quality, search time, concurrency, or automatic approval for individual strong matches in **Preferences**. Matching uses the filenames and audio details reported by peers. Review source details when the exact recording or audio quality matters.
+
+Two optional controls in **Preferences → Download preferences** let you compare search and scheduling behavior.
+
+- **Fast first-pass search** searches for the primary artist and title for up to 7 seconds. If it finds no strong match, the bridge searches by title for the configured full search time and combines the results. At a 5-second search time it runs a single pass. Fast matches can finish sooner, while tracks that need both passes take longer and some late fallback sources can be missed. The switch is off by default.
+- **Preferred slots per peer** favors approved sources whose peers are below the target, counting both bridge and other slskd transfers. The scheduler can exceed it when capacity would go unused. The overall transfer limit and priority for individual approvals still apply. The default of 0 disables the target.
 
 **Pause queue** stops new searches and transfer submissions. Searches already in progress finish, and slskd continues handling existing transfers. You can add searches and approve downloads while paused. Click **Resume queue** to start dispatching them.
 
