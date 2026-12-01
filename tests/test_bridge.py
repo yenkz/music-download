@@ -925,6 +925,74 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db.get_track(205)['status'], 'pending')
                 self.assertEqual(db.get_track(206)['status'], 'ready')
 
+    async def test_library_query_combines_accent_insensitive_terms_for_listing_and_bulk(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db = app.state.db
+        songs = [
+            Track('Human Behavíour', ['Björk', 'Guést'], 'Début', 180000),
+            Track('Human Behavíour', ['Björk'], 'Live', 190000),
+            Track('Other', ['Björk'], 'Début', 180000),
+            Track('Human Behavíour', ['Other'], 'Début', 180000, genres=['Guest']),
+        ]
+        playlist = db.import_playlist('Test', 'test', 'csv', songs)['playlist_id']
+        db.import_playlist('Other', 'other', 'csv', [
+            Track('Human Behavíour Live', ['Björk', 'Guést'], 'Début', 180000),
+        ])
+        scope = {'playlist_id': playlist, 'query': 'DEBUT behaviour BJO\u0308RK guest', 'status': 'ready'}
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1',
+                                         headers={'X-Local-Request': '1'}) as client:
+                listing = (await client.get('/api/tracks', params=scope)).json()
+                self.assertEqual([track['id'] for track in listing['items']], [1])
+                self.assertEqual(listing['downloadable'], 1)
+                self.assertEqual((await client.post('/api/bulk/count', json=scope)).json(), {'downloadable': 1})
+                batch = (await client.post('/api/bulk', json=scope)).json()
+                self.assertEqual(batch['total'], 1)
+                self.assertEqual(db.get_track(1)['status'], 'pending')
+                self.assertEqual(db.get_track(5)['status'], 'ready')
+
+    async def test_compact_library_revision_tracks_metadata_progress_membership_and_eligibility(self):
+        from app.main import create_app
+        app = create_app(self.config, start_worker=False)
+        db = app.state.db
+        songs = [self.song, Track('Other', ['Guest'], duration_ms=180000)]
+        playlist = db.import_playlist('Test', 'test', 'csv', songs)['playlist_id']
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1') as client:
+                async def page():
+                    listing = (await client.get('/api/tracks', params={'playlist_id': playlist, 'compact': True})).json()
+                    self.assertEqual(listing['tracks_revision'], (await client.get('/api/status')).json()['tracks_revision'])
+                    return listing
+
+                initial = await page()
+                self.assertEqual(await page(), initial)
+                metadata = Track(self.song.title, self.song.artists, spotify_id=self.song.spotify_id, genres=['House'], bpm=128)
+                self.assertEqual(db.enrich_spotify_tracks([metadata], playlist), 1)
+                tagged = await page()
+                self.assertNotEqual(tagged['tracks_revision'], initial['tracks_revision'])
+                self.assertEqual(tagged['items'][0]['genres'], ['House'])
+                db.update(1, status='downloading', progress=25)
+                downloading = await page()
+                db.update(1, progress=50)
+                advanced = await page()
+                self.assertNotEqual(advanced['tracks_revision'], downloading['tracks_revision'])
+                self.assertEqual(advanced['items'][0]['progress'], 50)
+                db.update(1, progress=50)
+                self.assertEqual(await page(), advanced)
+                db.import_playlist('Test', 'test', 'csv', songs[1:])
+                reimported = await page()
+                self.assertNotEqual(reimported['tracks_revision'], advanced['tracks_revision'])
+                self.assertEqual([track['id'] for track in reimported['items']], [2])
+                batch = db.prepare_bulk(TrackScope(playlist_id=playlist))
+                draft = await page()
+                self.assertEqual(draft['downloadable'], 0)
+                with db.connect() as conn:
+                    conn.execute('UPDATE bulk_batches SET confirmed_count=0 WHERE id=?', (batch['id'],))
+                confirmed = await page()
+                self.assertNotEqual(confirmed['tracks_revision'], draft['tracks_revision'])
+                self.assertEqual(confirmed['downloadable'], 1)
+
     async def test_selection_api_and_manual_approvals_use_the_background_queue(self):
         from app.main import create_app
         app = create_app(self.config, start_worker=False)

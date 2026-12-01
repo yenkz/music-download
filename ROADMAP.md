@@ -40,10 +40,15 @@ The review found that an individual **Find** could join the end of a large bulk 
 - Collection tracks distinguish finalizing, verified, missing, and unavailable files. **Find replacement** is available when the file is missing. Background scans reuse unchanged tags and can relink moved files.
 - The bridge indexes tags when it links completed downloads and uses an ISRC index for local lookup. A generated import against 30,000 file fixtures took 0.89 seconds before adding the index and 0.02 seconds with it. [Local scan](app/library.py) · [Local lookup](app/db.py)
 
+### Keep large libraries responsive
+
+- The browser checks a library revision in its regular status poll and fetches the track page when that revision changes. Paging, searching, and changing filters load the requested view on demand. [Browser polling](app/static/app.js) · [Library queries](app/db.py)
+- Library search combines accent-insensitive terms across artist, title, and album. The track table and bulk preparation use the same search.
+- On a generated 25,000-track library, the median genre-filtered database read for a 200-row page dropped from about 130 ms to 25 ms. Idle polls skip that read.
+
 ## Workflow improvements
 
 - **Carry playlists through to playback.** Show imported source order, export verified files as M3U8 and missing tracks as CSV, and show additions and removals on reimport. Use Spotify playlist snapshot IDs to skip fetching unchanged playlists. [Playlist storage and listings](app/db.py) · [Spotify snapshot guidance](https://developer.spotify.com/documentation/web-api/concepts/rate-limits#use-the-snapshot_id)
-- **Keep large libraries responsive.** Replace repeated full track-page reads with lightweight change checks and fetch detailed data when it changes. On a generated 25,000-track library, the genre-filtered read took about 130 ms versus 19 ms unfiltered before HTTP or rendering. Support accent-insensitive terms across artist, title, and album in one query. [Browser polling](app/static/app.js) · [Library queries](app/db.py)
 
 ## Benchmark
 

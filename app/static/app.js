@@ -17,6 +17,7 @@ const queueStages = ['pending', 'searching', 'approved', 'submitting', 'queued',
 let overview, library, playlist = null, criteria = {...defaults};
 let page = 0, renderedPage = 0, pageSize = Number(pageSizeSelect.value), renderedPageSize = pageSize;
 let listRequest = 0, selectionRequest = 0, choiceRequest = 0, selectedDownloadable = 0;
+let selectionCountFailed = false;
 let draftArtists = [], queryTimer, artistTimer, toastTimer;
 let artistChoices = [];
 let refreshInProgress = false, loadingTracks = false, likedRequested = false, slskdConnected;
@@ -124,6 +125,7 @@ function formatTime(ms) {
 
 function resetView() {
   clearTimeout(queryTimer);
+  queryTimer = undefined;
   listRequest++;
   selectionRequest++;
   page = 0;
@@ -131,6 +133,7 @@ function resetView() {
   library = null;
   selected.clear();
   selectedDownloadable = 0;
+  selectionCountFailed = false;
   updateViewControls();
   $('#select-page').disabled = true;
 }
@@ -312,7 +315,11 @@ async function refresh() {
 }
 
 async function loadTracks({poll = false} = {}) {
-  if (poll && loadingTracks) return;
+  if (poll && (loadingTracks || queryTimer !== undefined)) return;
+  if (poll && library?.tracks_revision && library.tracks_revision === overview.tracks_revision) {
+    if (selectionCountFailed) await refreshSelectionCount();
+    return;
+  }
   const request = ++listRequest;
   loadingTracks = true;
   const section = $('.table-wrap');
@@ -331,8 +338,7 @@ async function loadTracks({poll = false} = {}) {
     renderedPageSize = pageSize;
     renderTracks(next.items);
     renderFilters();
-    const current = overview?.playlists.find(item => item.id === playlist);
-    const all = current ? current.track_count : overview?.total ?? next.total;
+    const all = next.missing_metadata.total;
     const resultCount = next.total === all ? count(all, 'track') : `${number(next.total)} of ${count(all, 'track')}`;
     setText('#view-description', next.total && next.downloadable !== next.total ? `${resultCount} · ${number(next.downloadable)} eligible for download` : resultCount);
     setText('#table-count', next.total ? `${number(page * pageSize + 1)}–${number(page * pageSize + next.items.length)} of ${count(next.total, 'track')}` : '0 tracks');
@@ -504,6 +510,7 @@ function updateViewControls() {
 
 async function refreshSelectionCount() {
   const request = ++selectionRequest;
+  selectionCountFailed = false;
   if (!selected.size) {
     updateViewControls();
     return;
@@ -513,7 +520,10 @@ async function refreshSelectionCount() {
     if (request !== selectionRequest) return;
     selectedDownloadable = result.downloadable;
   } catch (error) {
-    if (request === selectionRequest) toast(error.message, true);
+    if (request === selectionRequest) {
+      selectionCountFailed = true;
+      toast(error.message, true);
+    }
   }
   updateViewControls();
 }
@@ -1189,7 +1199,10 @@ for (const tab of document.querySelectorAll('.filter')) {
 }
 $('#search').oninput = () => {
   resetView();
-  queryTimer = setTimeout(loadTracks, 230);
+  queryTimer = setTimeout(() => {
+    queryTimer = undefined;
+    loadTracks();
+  }, 230);
 };
 $('#open-filters').onclick = () => {
   if ($('#filter-panel').hidden) showFilters();
@@ -1299,6 +1312,7 @@ $('#select-page').onchange = event => {
 $('#clear-selection').onclick = () => { selected.clear(); refreshSelectionCount(); };
 pageSizeSelect.onchange = event => {
   clearTimeout(queryTimer);
+  queryTimer = undefined;
   pageSize = Number(event.target.value);
   page = 0;
   loadTracks();

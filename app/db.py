@@ -3,6 +3,7 @@ import json
 import sqlite3
 import time
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from .matching import MATCH_SETTINGS, approved_sources, assess_candidates, matching_preferences
@@ -22,6 +23,19 @@ COLLECTION_FILTERS = {'downloaded': 'verified', 'finalizing': 'finalizing', 'mis
 BULK_ATTENTION = '''(error IS NOT NULL OR bulk_warning IS NOT NULL OR status IN ('not_found','failed','held','skipped')
     OR (status='downloaded' AND collection_state IN ('missing','unavailable'))
     OR (status='review' AND (bulk_best IS NULL OR bulk_fallback IS NULL)))'''
+COMPACT_TRACK_FIELDS = ('id', 'title', 'artist', 'album', 'duration_ms', 'release_year', 'genres', 'bpm',
+                        'status', 'progress', 'error', 'bulk_warning', 'local_path', 'interactive', 'collection_state')
+LIBRARY_REVISION_FIELDS = {
+    'tracks': COMPACT_TRACK_FIELDS + ('artists', 'bulk_batch_id', 'bulk_search'),
+    'playlist_tracks': ('playlist_id', 'track_id'),
+    'bulk_batches': ('id', 'confirmed_count', 'approve_remaining'),
+}
+normalize_facet = lru_cache(maxsize=4096)(normalize)
+
+
+def matches_library_query(text, terms):
+    normalized = normalize(text)
+    return all(term in normalized for term in terms.split())
 
 
 def track_conditions(scope):
@@ -35,9 +49,14 @@ def track_conditions(scope):
     elif scope.status:
         conditions.append('t.status=?')
         args.append(scope.status)
-    if scope.query:
-        conditions.append('(t.title LIKE ? OR t.artist LIKE ?)')
-        args.extend(['%'+scope.query+'%'] * 2)
+    if query := scope.query.strip():
+        text = "(t.artist || ' ' || t.title || ' ' || t.album)"
+        if terms := normalize(query):
+            conditions.append(f'matches_library_query({text}, ?)')
+            args.append(terms)
+        else:
+            conditions.append(f'instr(casefold_text({text}), ?) > 0')
+            args.append(query.casefold())
     for field in ('title', 'album'):
         if term := getattr(scope, field).strip().casefold():
             conditions.append(f'instr(casefold_text(t.{field}), ?) > 0')
@@ -167,6 +186,27 @@ class Database:
                     WHERE EXISTS (SELECT 1 FROM settings WHERE key='queue_running' AND value='false')''')
             if 'search_rejections' not in columns:
                 self.refresh_reviews(db, self.read_settings(db))
+            self.init_library_revision(db)
+
+    @staticmethod
+    def init_library_revision(db):
+        db.execute('''CREATE TABLE IF NOT EXISTS library_revision (
+            id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL)''')
+        db.execute('INSERT OR IGNORE INTO library_revision VALUES (1, lower(hex(randomblob(16))))')
+        bump = 'UPDATE library_revision SET revision=lower(hex(randomblob(16))) WHERE id=1;'
+        # Track the fields used by compact pages, their counts and bulk eligibility.
+        for table, fields in LIBRARY_REVISION_FIELDS.items():
+            changed = ' OR '.join(f'OLD.{field} IS NOT NEW.{field}' for field in fields)
+            for event in ('INSERT', 'UPDATE', 'DELETE'):
+                clause = f'{event} ON {table}'
+                if event == 'UPDATE':
+                    clause = f'UPDATE OF {", ".join(fields)} ON {table} WHEN {changed}'
+                db.execute(f'''CREATE TRIGGER IF NOT EXISTS library_revision_{table}_{event.lower()}
+                    AFTER {clause} BEGIN {bump} END''')
+
+    @staticmethod
+    def read_library_revision(db):
+        return db.execute('SELECT revision FROM library_revision WHERE id=1').fetchone()[0]
 
     def recover_interrupted_searches(self, track_id=None):
         with self.connect() as db:
@@ -177,8 +217,9 @@ class Database:
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
-        db.create_function('normalize_text', 1, normalize, deterministic=True)
+        db.create_function('normalize_text', 1, normalize_facet, deterministic=True)
         db.create_function('casefold_text', 1, str.casefold, deterministic=True)
+        db.create_function('matches_library_query', 2, matches_library_query, deterministic=True)
         db.execute('PRAGMA foreign_keys=ON')
         try:
             with db:
@@ -631,11 +672,13 @@ class Database:
     def library(self, playlist_id=None, status=None, query='', limit=100, offset=0, *, scope=None, track_ids=None, compact=False):
         scope = scope or TrackScope(playlist_id=playlist_id, status=status, query=query)
         where, args = track_conditions(scope)
-        fields = ('t.id, t.title, t.artist, t.album, t.duration_ms, t.release_year, t.genres, t.bpm, t.status, '
-                  't.progress, t.error, t.bulk_warning, t.local_path, t.interactive, t.collection_state') if compact else 't.*'
+        fields = ', '.join(f't.{field}' for field in COMPACT_TRACK_FIELDS) if compact else 't.*'
         with self.connect() as db:
             db.execute('BEGIN')
-            total = db.execute('SELECT COUNT(*) FROM tracks t WHERE '+where, args).fetchone()[0]
+            revision = self.read_library_revision(db) if compact else None
+            eligible, eligible_args = self.bulk_eligibility(track_ids)
+            total, downloadable = db.execute(f'''SELECT COUNT(*), COUNT(*) FILTER (WHERE {eligible})
+                FROM tracks t WHERE {where}''', (*eligible_args, *args)).fetchone()
             rows = db.execute(f'SELECT {fields} FROM tracks t WHERE '+where+' ORDER BY t.id LIMIT ? OFFSET ?', (*args, limit, offset))
             items = [self.decode(r) for r in rows]
             if compact:
@@ -646,16 +689,18 @@ class Database:
             coverage = db.execute('''SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE json_array_length(genres)=0) AS genre,
                 COUNT(*) FILTER (WHERE release_year IS NULL) AS year, COUNT(*) FILTER (WHERE bpm IS NULL) AS bpm
                 FROM tracks t WHERE '''+coverage_scope, coverage_args).fetchone()
-            downloadable = self.bulk_count(scope, track_ids, connection=db)
-            return {'items': items, 'total': total, 'missing_metadata': dict(coverage), 'downloadable': downloadable}
+            page = {'items': items, 'total': total, 'missing_metadata': dict(coverage), 'downloadable': downloadable}
+            if compact:
+                page['tracks_revision'] = revision
+            return page
 
     @staticmethod
-    def bulk_eligibility(scope, track_ids):
-        where, args = track_conditions(scope)
+    def bulk_eligibility(track_ids):
+        args = []
         statuses = "'ready','pending','searching','review','not_found','failed'"
         if track_ids is not None:
             statuses += ",'skipped'"
-        where += f''' AND t.status IN ({statuses}) AND NOT EXISTS
+        where = f'''t.status IN ({statuses}) AND NOT EXISTS
             (SELECT 1 FROM bulk_batches b WHERE b.id=t.bulk_batch_id AND
             (b.confirmed_count IS NULL OR (b.approve_remaining=1 AND t.bulk_search=1 AND t.status IN ('pending','searching'))))'''
         if track_ids is not None:
@@ -663,15 +708,15 @@ class Database:
             args.append(json.dumps(track_ids))
         return where, args
 
-    def bulk_count(self, scope, track_ids=None, *, connection=None):
-        where, args = self.bulk_eligibility(scope, track_ids)
-        if connection is not None:
-            return connection.execute('SELECT COUNT(*) FROM tracks t WHERE '+where, args).fetchone()[0]
+    def bulk_count(self, scope, track_ids=None):
+        where, args = track_conditions(scope)
+        eligible, eligible_args = self.bulk_eligibility(track_ids)
         with self.connect() as db:
-            return db.execute('SELECT COUNT(*) FROM tracks t WHERE '+where, args).fetchone()[0]
+            return db.execute(f'SELECT COUNT(*) FROM tracks t WHERE {where} AND {eligible}', (*args, *eligible_args)).fetchone()[0]
 
     def prepare_bulk(self, scope, track_ids=None):
-        where, args = self.bulk_eligibility(scope, track_ids)
+        where, args = track_conditions(scope)
+        eligible, eligible_args = self.bulk_eligibility(track_ids)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             playlist = db.execute('SELECT name FROM playlists WHERE id=?', (scope.playlist_id,)).fetchone()
@@ -686,8 +731,8 @@ class Database:
                     (SELECT value FROM json_each(t.candidates) WHERE json_extract(value,'$.strong')
                        AND json_extract(value,'$.username') != json_extract(t.candidates,'$[0].username') ORDER BY key LIMIT 1),
                     CASE WHEN json_extract(candidates,'$[1].strong') THEN json_extract(candidates,'$[1]') END) END,
-                status=CASE WHEN status IN ('review','searching') THEN status ELSE 'pending' END WHERE '''+where,
-                (batch_id, time.time(), *args)).rowcount
+                status=CASE WHEN status IN ('review','searching') THEN status ELSE 'pending' END WHERE '''+where+' AND '+eligible,
+                (batch_id, time.time(), *args, *eligible_args)).rowcount
             if not count:
                 raise ValueError('No eligible tracks match this view. Check the filters or open any existing bulk batch.')
             if db.execute("SELECT 1 FROM tracks WHERE bulk_batch_id=? AND status='pending' LIMIT 1", (batch_id,)).fetchone():
@@ -785,6 +830,8 @@ class Database:
 
     def summary(self):
         with self.connect() as db:
+            db.execute('BEGIN')
+            revision = self.read_library_revision(db)
             counts = {r['label']: r['count'] for r in db.execute('''SELECT CASE WHEN status='downloaded'
                 AND collection_state IS NOT 'verified' THEN COALESCE(collection_state,'finalizing')
                 ELSE status END AS label, COUNT(*) AS count FROM tracks GROUP BY label''')}
@@ -798,4 +845,5 @@ class Database:
                 AND (t.status IN ('approved','submitting','queued','downloading','held') OR
                 (t.bulk_search=1 AND t.status IN ('pending','searching')))) ORDER BY b.id DESC''')]
         return {'counts': counts, 'playlists': playlists, 'total': sum(counts.values()),
-                'duplicates_saved': max(0, memberships - sum(counts.values())), 'bulk_batches': batches}
+                'duplicates_saved': max(0, memberships - sum(counts.values())), 'bulk_batches': batches,
+                'tracks_revision': revision}

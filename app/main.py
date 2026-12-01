@@ -183,7 +183,7 @@ def create_app(config=None, start_worker=True):
 
     @app.get('/api/status')
     async def status():
-        summary = db.summary()
+        summary = await asyncio.to_thread(db.summary)
         return summary | {'settings': db.settings(), 'transfer_slots': service.slot_usage(summary['counts']),
             'genre_jobs': db.genre_jobs(), 'spotify': {'configured': bool(config.spotify_client_id),
             'connected': bool(spotify.tokens), 'liked_songs_access': spotify.can_read_liked_songs,

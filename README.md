@@ -104,6 +104,8 @@ After slskd completes a transfer, **Finalizing** means the bridge is waiting to 
 
 ### Filters and duplicate tracks
 
+Use library search to combine terms from the artist, title, and album in any order. For example, `bjork debut human` can find “Human Behaviour” by Björk on *Debut*. Search ignores accents and capitalization.
+
 Filter by artist, title, album, duration, release year, BPM, and included or excluded genres. Exclusion-only genre filters and BPM ranges keep tracks with unknown values by default. Change the missing-metadata options in **Filters**. Use **Add metadata CSV** in that panel to add tags to tracks in the current playlist with matching Spotify IDs or ISRCs.
 
 Playlists share track records and transfer history. The app matches Spotify IDs, ISRC recording IDs, or the same normalized title and artist list with a duration within two seconds. Versions such as live recordings and remixes stay distinct when their metadata identifies them. Missing IDs or duration can leave apparent duplicates. A local scan uses file tags to recognize existing copies and can relink files moved outside the app.
